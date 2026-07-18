@@ -47,6 +47,15 @@ public class TestAggregationMaskCompiler
     };
 
     @Test
+    public void testGeneratedClassIsHidden()
+            throws ReflectiveOperationException
+    {
+        AggregationMaskBuilder maskBuilder = generateAggregationMaskBuilder(1).newInstance();
+        assertThat(maskBuilder.getClass().isHidden()).isTrue();
+        assertThat(maskBuilder.getClass().getPackageName()).isEqualTo(AggregationMaskCompiler.class.getPackageName());
+    }
+
+    @Test
     public void testSupplier()
     {
         testSupplier(INTERPRETED_MASK_BUILDER_SUPPLIER);
