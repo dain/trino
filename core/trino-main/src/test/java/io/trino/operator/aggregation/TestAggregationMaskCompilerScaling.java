@@ -27,7 +27,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestAggregationMaskCompilerScaling
 {
-    private static final int[] CHANNEL_COUNTS = {0, 1, 8, 32, 64, 128, 256};
+    private static final int[] CHANNEL_COUNTS = {0, 1, 8, 32, 64, 65, 128, 256, 512};
 
     @Test
     public void testGeometricScalingFloor()
@@ -40,7 +40,8 @@ public class TestAggregationMaskCompilerScaling
     private static void verifyMaskBuilder(int channelCount)
     {
         int[] channels = IntStream.range(0, channelCount).toArray();
-        AggregationMaskBuilder maskBuilder = runStage(Stage.GENERATE, channelCount, () -> generateAggregationMaskBuilder(channels).newInstance());
+        var constructor = runStage(Stage.GENERATE, channelCount, () -> generateAggregationMaskBuilder(channels));
+        AggregationMaskBuilder maskBuilder = runStage(Stage.INSTANTIATE, channelCount, constructor::newInstance);
 
         Block valueBlock = new ShortArrayBlock(1, Optional.empty(), new short[1]);
         Block[] blocks = new Block[channelCount];
@@ -65,6 +66,7 @@ public class TestAggregationMaskCompilerScaling
     private enum Stage
     {
         GENERATE,
+        INSTANTIATE,
         FIRST_ACCESS,
     }
 

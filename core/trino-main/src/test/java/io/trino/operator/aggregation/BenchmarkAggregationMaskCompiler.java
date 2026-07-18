@@ -51,7 +51,7 @@ public class BenchmarkAggregationMaskCompiler
     @State(Scope.Thread)
     public static class GenerationData
     {
-        @Param({"0", "1", "3", "8", "16", "32", "64"})
+        @Param({"0", "1", "3", "8", "16", "32", "64", "512"})
         public int channelCount;
 
         private int[] nonNullArgumentChannels;

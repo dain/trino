@@ -30,10 +30,12 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
@@ -243,6 +245,42 @@ public class BenchmarkAggregationMaskBuilder
     public Object booleanMaskScalar(BooleanMaskData data)
     {
         return data.scalarMaskBuilder.buildAggregationMask(data.page, Optional.of(data.maskBlock));
+    }
+
+    @Benchmark
+    public Object wideSomeNullsInterpreted(WideMaskData data)
+    {
+        return data.interpretedMaskBuilder.buildAggregationMask(data.page, Optional.empty());
+    }
+
+    @Benchmark
+    public Object wideSomeNullsCompiled(WideMaskData data)
+    {
+        return data.compiledMaskBuilder.buildAggregationMask(data.page, Optional.empty());
+    }
+
+    @State(Scope.Thread)
+    public static class WideMaskData
+    {
+        private static final int CHANNEL_COUNT = 512;
+        private static final int POSITION_COUNT = 10_000;
+
+        private AggregationMaskBuilder interpretedMaskBuilder;
+        private AggregationMaskBuilder compiledMaskBuilder;
+        private Page page;
+
+        @Setup
+        public void setup()
+        {
+            int[] channels = IntStream.range(0, CHANNEL_COUNT).toArray();
+            interpretedMaskBuilder = new InterpretedAggregationMaskBuilder(channels);
+            compiledMaskBuilder = compiledMaskBuilder(channels);
+
+            Block nullableBlock = new ShortArrayBlock(POSITION_COUNT, someNullValidity(POSITION_COUNT, 0.3), new short[POSITION_COUNT]);
+            Block[] blocks = new Block[CHANNEL_COUNT];
+            Arrays.fill(blocks, nullableBlock);
+            page = new Page(POSITION_COUNT, blocks);
+        }
     }
 
     @State(Scope.Thread)

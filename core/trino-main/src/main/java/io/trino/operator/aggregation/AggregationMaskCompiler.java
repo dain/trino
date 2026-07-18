@@ -46,6 +46,7 @@ import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantNull;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.BytecodeExpressions.newArray;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
 import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
@@ -53,16 +54,23 @@ import static io.airlift.classfile.Parameter.arg;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.util.Arrays.fill;
 import static java.util.Arrays.stream;
 
 public final class AggregationMaskCompiler
 {
+    // Benchmarks on Intel and Graviton favor the unrolled shape through 64 channels and the wide shape at 128 and above.
+    private static final int MAX_UNROLLED_ARGUMENT_CHANNELS = 64;
     private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
 
     private AggregationMaskCompiler() {}
 
     public static Constructor<? extends AggregationMaskBuilder> generateAggregationMaskBuilder(int... nonNullArgumentChannels)
     {
+        if (nonNullArgumentChannels.length > MAX_UNROLLED_ARGUMENT_CHANNELS) {
+            return generateWideAggregationMaskBuilder(nonNullArgumentChannels);
+        }
+
         ClassDefinition definition = ClassDefinition.define(ClassDesc.of(AggregationMaskCompiler.class.getPackageName() + ".GeneratedAggregationMaskBuilder"))
                 .access(PUBLIC, FINAL)
                 .addInterface(AggregationMaskBuilder.class);
@@ -248,6 +256,46 @@ public final class AggregationMaskCompiler
                 selectedPositions,
                 selectedPositionsIndex));
 
+        return defineAggregationMaskBuilder(definition);
+    }
+
+    private static Constructor<? extends AggregationMaskBuilder> generateWideAggregationMaskBuilder(int[] nonNullArgumentChannels)
+    {
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(AggregationMaskCompiler.class.getPackageName() + ".GeneratedAggregationMaskBuilder"))
+                .access(PUBLIC, FINAL)
+                .addInterface(AggregationMaskBuilder.class);
+
+        FieldDefinition stateField = definition.field("state", WideAggregationMaskState.class).access(PRIVATE, FINAL).build();
+
+        MethodDefinition constructor = definition.constructor().access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(
+                        stateField,
+                        newInstance(
+                                WideAggregationMaskState.class,
+                                newArray(int[].class, stream(nonNullArgumentChannels).mapToObj(channel -> constantInt(channel)).toList()))))
+                .ret();
+
+        Parameter argumentsParameter = arg("arguments", Page.class);
+        Parameter maskBlockParameter = arg("optionalMaskBlock", Optional.class);
+        MethodDefinition method = definition.method(
+                        "buildAggregationMask",
+                        AggregationMask.class,
+                        argumentsParameter,
+                        maskBlockParameter)
+                .access(PUBLIC);
+        method.body().ret(method.thisVariable().getField(stateField).invoke(
+                "buildAggregationMask",
+                AggregationMask.class,
+                argumentsParameter,
+                maskBlockParameter));
+
+        return defineAggregationMaskBuilder(definition);
+    }
+
+    private static Constructor<? extends AggregationMaskBuilder> defineAggregationMaskBuilder(ClassDefinition definition)
+    {
         Class<? extends AggregationMaskBuilder> builderClass = HIDDEN_CLASS_DEFINER.defineClass(definition.build())
                 .lookupClass()
                 .asSubclass(AggregationMaskBuilder.class);
@@ -271,6 +319,121 @@ public final class AggregationMaskCompiler
         return block.isNull().or(
                 testPositionIsNotNull(block, mayHaveNulls, position)
                         .and(block.invoke("getBoolean", boolean.class, position)));
+    }
+
+    static final class WideAggregationMaskState
+    {
+        private final int[] nonNullArgumentChannels;
+        private final boolean[] mayHaveNulls;
+        private final Bitmap[] validities;
+        private int[] selectedPositions = new int[0];
+
+        public WideAggregationMaskState(int[] nonNullArgumentChannels)
+        {
+            this.nonNullArgumentChannels = nonNullArgumentChannels;
+            mayHaveNulls = new boolean[nonNullArgumentChannels.length];
+            validities = new Bitmap[nonNullArgumentChannels.length];
+        }
+
+        @UsedByGeneratedCode
+        public AggregationMask buildAggregationMask(Page arguments, Optional<Block> optionalMaskBlock)
+        {
+            try {
+                return buildAggregationMaskInternal(arguments, optionalMaskBlock);
+            }
+            finally {
+                // Bitmap retains its underlying validity array. Do not retain input data between calls.
+                fill(validities, null);
+            }
+        }
+
+        private AggregationMask buildAggregationMaskInternal(Page arguments, Optional<Block> optionalMaskBlock)
+        {
+            int positionCount = arguments.getPositionCount();
+            if (positionCount == 0) {
+                return AggregationMask.createSelectNone(positionCount);
+            }
+
+            Block maskBlock = optionalMaskBlock.orElse(null);
+            boolean maskBlockMayHaveNull = maskBlock != null && maskBlock.mayHaveNull();
+
+            if (maskBlock instanceof RunLengthEncodedBlock rleMaskBlock) {
+                BitArrayBlock rleValue = (BitArrayBlock) rleMaskBlock.getValue();
+                if (!testMaskBlock(rleValue, maskBlockMayHaveNull, 0)) {
+                    return AggregationMask.createSelectNone(positionCount);
+                }
+                maskBlock = null;
+                maskBlockMayHaveNull = false;
+            }
+
+            boolean argumentsMayHaveNull = false;
+            for (int index = 0; index < nonNullArgumentChannels.length; index++) {
+                Block block = arguments.getBlock(nonNullArgumentChannels[index]);
+                if (isAlwaysNull(block)) {
+                    return AggregationMask.createSelectNone(positionCount);
+                }
+                mayHaveNulls[index] = block.mayHaveNull();
+                argumentsMayHaveNull |= mayHaveNulls[index];
+            }
+
+            if (maskBlock == null && !argumentsMayHaveNull) {
+                return AggregationMask.createSelectAll(positionCount);
+            }
+
+            if (selectedPositions.length < positionCount) {
+                selectedPositions = new int[positionCount];
+            }
+
+            int selectedPositionsIndex = 0;
+            if (maskBlock instanceof DictionaryBlock dictionaryBlock) {
+                BitArrayBlock maskValueBlock = (BitArrayBlock) dictionaryBlock.getDictionary();
+                int[] rawIds = dictionaryBlock.getRawIds();
+                int rawIdsOffset = dictionaryBlock.getRawIdsOffset();
+                for (int pagePosition = 0; pagePosition < positionCount; pagePosition++) {
+                    int maskValueBlockPosition = rawIds[rawIdsOffset + pagePosition];
+                    if (testMaskBlock(maskValueBlock, maskBlockMayHaveNull, maskValueBlockPosition) && argumentsAreNotNull(arguments, pagePosition)) {
+                        selectedPositions[selectedPositionsIndex++] = pagePosition;
+                    }
+                }
+            }
+            else {
+                BitArrayBlock maskValueBlock = (BitArrayBlock) maskBlock;
+                selectedPositionsIndex = selectPositionsByWord(
+                        selectedPositions,
+                        positionCount,
+                        maskValueBlock,
+                        arguments,
+                        nonNullArgumentChannels,
+                        validities);
+                if (selectedPositionsIndex >= 0) {
+                    return AggregationMask.createSelectedPositions(positionCount, selectedPositions, selectedPositionsIndex);
+                }
+
+                selectedPositionsIndex = 0;
+                for (int pagePosition = 0; pagePosition < positionCount; pagePosition++) {
+                    if (testMaskBlock(maskValueBlock, maskBlockMayHaveNull, pagePosition) && argumentsAreNotNull(arguments, pagePosition)) {
+                        selectedPositions[selectedPositionsIndex++] = pagePosition;
+                    }
+                }
+            }
+
+            return AggregationMask.createSelectedPositions(positionCount, selectedPositions, selectedPositionsIndex);
+        }
+
+        private boolean argumentsAreNotNull(Page arguments, int position)
+        {
+            for (int index = 0; index < nonNullArgumentChannels.length; index++) {
+                if (mayHaveNulls[index] && arguments.getBlock(nonNullArgumentChannels[index]).isNull(position)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static boolean testMaskBlock(@Nullable BitArrayBlock block, boolean mayHaveNulls, int position)
+    {
+        return block == null || ((!mayHaveNulls || !block.isNull(position)) && block.getBoolean(position));
     }
 
     @UsedByGeneratedCode
