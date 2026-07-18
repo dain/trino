@@ -18,14 +18,14 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.instruction.LabelNode;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.airlift.log.Logger;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableLoadingCache;
@@ -46,30 +46,30 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.util.List;
 import java.util.Objects;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class OrderingCompiler
 {
     private static final Logger log = Logger.get(OrderingCompiler.class);
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
 
     private final NonEvictableLoadingCache<PagesIndexComparatorCacheKey, PagesIndexOrdering> pagesIndexOrderings = buildNonEvictableCache(
             CacheBuilder.newBuilder()
@@ -141,21 +141,19 @@ public class OrderingCompiler
             List<Integer> sortChannels,
             List<SortOrder> sortOrders)
     {
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
+        ClassDefinition classDefinition = ClassDefinition.define(ClassDesc.of(OrderingCompiler.class.getPackageName() + ".GeneratedPagesIndexComparator"))
+                .access(PUBLIC, FINAL)
+                .addInterface(PagesIndexComparator.class);
 
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("PagesIndexComparator"),
-                type(Object.class),
-                type(PagesIndexComparator.class));
+        classDefinition.defaultConstructor().access(PUBLIC);
+        generatePageIndexCompareTo(classDefinition, sortTypes, sortChannels, sortOrders);
 
-        classDefinition.declareDefaultConstructor(a(PUBLIC));
-        generatePageIndexCompareTo(classDefinition, callSiteBinder, sortTypes, sortChannels, sortOrders);
-
-        return defineHiddenClass(classDefinition, PagesIndexComparator.class, callSiteBinder.getClassData());
+        return HIDDEN_CLASS_DEFINER.defineClass(classDefinition.build())
+                .lookupClass()
+                .asSubclass(PagesIndexComparator.class);
     }
 
-    private void generatePageIndexCompareTo(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
+    private void generatePageIndexCompareTo(ClassDefinition classDefinition, List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
     {
         checkArgument(sortTypes.size() == sortChannels.size(), "sortTypes and sortChannels must be the same size");
         checkArgument(sortTypes.size() == sortOrders.size(), "sortTypes and sortOrders must be the same size");
@@ -163,59 +161,29 @@ public class OrderingCompiler
         Parameter pagesIndex = arg("pagesIndex", PagesIndex.class);
         Parameter leftPosition = arg("leftPosition", int.class);
         Parameter rightPosition = arg("rightPosition", int.class);
-        MethodDefinition compareToMethod = classDefinition.declareMethod(a(PUBLIC), "compareTo", type(int.class), pagesIndex, leftPosition, rightPosition);
-        Scope scope = compareToMethod.getScope();
+        MethodDefinition compareToMethod = classDefinition.method("compareTo", int.class, pagesIndex, leftPosition, rightPosition)
+                .access(PUBLIC);
+        CodeBlock.Builder body = compareToMethod.body();
 
-        Variable valueAddresses = scope.declareVariable(LongArrayList.class, "valueAddresses");
-        compareToMethod
-                .getBody()
-                .comment("LongArrayList valueAddresses = pagesIndex.valueAddresses")
-                .append(valueAddresses.set(pagesIndex.invoke("getValueAddresses", LongArrayList.class)));
+        Variable valueAddresses = body.declare("valueAddresses", pagesIndex.invoke("getValueAddresses", LongArrayList.class));
 
-        Variable leftPageAddress = scope.declareVariable(long.class, "leftPageAddress");
-        compareToMethod
-                .getBody()
-                .comment("long leftPageAddress = valueAddresses.getLong(leftPosition)")
-                .append(leftPageAddress.set(valueAddresses.invoke("getLong", long.class, leftPosition)));
+        Variable leftPageAddress = body.declare("leftPageAddress", valueAddresses.invoke("getLong", long.class, leftPosition));
 
-        Variable leftBlockIndex = scope.declareVariable(int.class, "leftBlockIndex");
-        compareToMethod
-                .getBody()
-                .comment("int leftBlockIndex = decodeSliceIndex(leftPageAddress)")
-                .append(leftBlockIndex.set(invokeStatic(SyntheticAddress.class, "decodeSliceIndex", int.class, leftPageAddress)));
+        Variable leftBlockIndex = body.declare("leftBlockIndex", invokeStatic(SyntheticAddress.class, "decodeSliceIndex", int.class, leftPageAddress));
 
-        Variable leftBlockPosition = scope.declareVariable(int.class, "leftBlockPosition");
-        compareToMethod
-                .getBody()
-                .comment("int leftBlockPosition = decodePosition(leftPageAddress)")
-                .append(leftBlockPosition.set(invokeStatic(SyntheticAddress.class, "decodePosition", int.class, leftPageAddress)));
+        Variable leftBlockPosition = body.declare("leftBlockPosition", invokeStatic(SyntheticAddress.class, "decodePosition", int.class, leftPageAddress));
 
-        Variable rightPageAddress = scope.declareVariable(long.class, "rightPageAddress");
-        compareToMethod
-                .getBody()
-                .comment("long rightPageAddress = valueAddresses.getLong(rightPosition);")
-                .append(rightPageAddress.set(valueAddresses.invoke("getLong", long.class, rightPosition)));
+        Variable rightPageAddress = body.declare("rightPageAddress", valueAddresses.invoke("getLong", long.class, rightPosition));
 
-        Variable rightBlockIndex = scope.declareVariable(int.class, "rightBlockIndex");
-        compareToMethod
-                .getBody()
-                .comment("int rightBlockIndex = decodeSliceIndex(rightPageAddress)")
-                .append(rightBlockIndex.set(invokeStatic(SyntheticAddress.class, "decodeSliceIndex", int.class, rightPageAddress)));
+        Variable rightBlockIndex = body.declare("rightBlockIndex", invokeStatic(SyntheticAddress.class, "decodeSliceIndex", int.class, rightPageAddress));
 
-        Variable rightBlockPosition = scope.declareVariable(int.class, "rightBlockPosition");
-        compareToMethod
-                .getBody()
-                .comment("int rightBlockPosition = decodePosition(rightPageAddress)")
-                .append(rightBlockPosition.set(invokeStatic(SyntheticAddress.class, "decodePosition", int.class, rightPageAddress)));
+        Variable rightBlockPosition = body.declare("rightBlockPosition", invokeStatic(SyntheticAddress.class, "decodePosition", int.class, rightPageAddress));
 
         for (int i = 0; i < sortChannels.size(); i++) {
             int sortChannel = sortChannels.get(i);
             SortOrder sortOrder = sortOrders.get(i);
             Type sortType = sortTypes.get(i);
             MethodHandle compareBlockValue = getBlockPositionOrderingOperator(sortOrder, sortType);
-
-            BytecodeBlock block = new BytecodeBlock()
-                    .setDescription("compare channel " + sortChannel + " " + sortOrder);
 
             BytecodeExpression leftBlock = pagesIndex
                     .invoke("getChannel", ObjectArrayList.class, constantInt(sortChannel))
@@ -227,23 +195,19 @@ public class OrderingCompiler
                     .invoke("get", Object.class, rightBlockIndex)
                     .cast(Block.class);
 
-            block.append(invoke(callSiteBinder.bind(compareBlockValue), "compareBlockValue", leftBlock, leftBlockPosition, rightBlock, rightBlockPosition));
-
-            LabelNode equal = new LabelNode("equal");
-            block.comment("if (compare != 0) return compare")
-                    .dup()
-                    .ifZeroGoto(equal)
-                    .retInt()
-                    .visitLabel(equal)
-                    .pop(int.class);
-
-            compareToMethod.getBody().append(block);
+            Variable comparison = body.declare("comparison" + i, boundMethodHandle(compareBlockValue).invoke(
+                    leftBlock,
+                    leftBlockPosition,
+                    rightBlock,
+                    rightBlockPosition));
+            body.append(IfStatement.builder()
+                    .condition(comparison.notEqual(constantInt(0)))
+                    .then(block(comparison.ret()))
+                    .build());
         }
 
         // values are equal
-        compareToMethod.getBody()
-                .push(0)
-                .retInt();
+        body.ret(constantInt(0));
     }
 
     private MethodHandle getBlockPositionOrderingOperator(SortOrder sortOrder, Type sortType)
@@ -278,22 +242,20 @@ public class OrderingCompiler
 
     private Class<? extends PageWithPositionComparator> generatePageWithPositionComparatorClass(List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
     {
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
+        ClassDefinition classDefinition = ClassDefinition.define(ClassDesc.of(OrderingCompiler.class.getPackageName() + ".GeneratedPageWithPositionComparator"))
+                .access(PUBLIC, FINAL)
+                .addInterface(PageWithPositionComparator.class);
 
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("PageWithPositionComparator"),
-                type(Object.class),
-                type(PageWithPositionComparator.class));
+        classDefinition.defaultConstructor().access(PUBLIC);
 
-        classDefinition.declareDefaultConstructor(a(PUBLIC));
+        generateMergeSortCompareTo(classDefinition, sortTypes, sortChannels, sortOrders);
 
-        generateMergeSortCompareTo(classDefinition, callSiteBinder, sortTypes, sortChannels, sortOrders);
-
-        return defineHiddenClass(classDefinition, PageWithPositionComparator.class, callSiteBinder.getClassData());
+        return HIDDEN_CLASS_DEFINER.defineClass(classDefinition.build())
+                .lookupClass()
+                .asSubclass(PageWithPositionComparator.class);
     }
 
-    private void generateMergeSortCompareTo(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
+    private void generateMergeSortCompareTo(ClassDefinition classDefinition, List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
     {
         checkArgument(sortTypes.size() == sortChannels.size(), "sortTypes and sortChannels must be the same size");
         checkArgument(sortTypes.size() == sortOrders.size(), "sortTypes and sortOrders must be the same size");
@@ -302,7 +264,9 @@ public class OrderingCompiler
         Parameter leftPosition = arg("leftPosition", int.class);
         Parameter rightPage = arg("rightPage", Page.class);
         Parameter rightPosition = arg("rightPosition", int.class);
-        MethodDefinition compareToMethod = classDefinition.declareMethod(a(PUBLIC), "compareTo", type(int.class), leftPage, leftPosition, rightPage, rightPosition);
+        MethodDefinition compareToMethod = classDefinition.method("compareTo", int.class, leftPage, leftPosition, rightPage, rightPosition)
+                .access(PUBLIC);
+        CodeBlock.Builder body = compareToMethod.body();
 
         for (int i = 0; i < sortChannels.size(); i++) {
             int sortChannel = sortChannels.get(i);
@@ -310,32 +274,25 @@ public class OrderingCompiler
             Type sortType = sortTypes.get(i);
             MethodHandle compareBlockValue = getBlockPositionOrderingOperator(sortOrder, sortType);
 
-            BytecodeBlock block = new BytecodeBlock()
-                    .setDescription("compare channel " + sortChannel + " " + sortOrder);
-
             BytecodeExpression leftBlock = leftPage
                     .invoke("getBlock", Block.class, constantInt(sortChannel));
 
             BytecodeExpression rightBlock = rightPage
                     .invoke("getBlock", Block.class, constantInt(sortChannel));
 
-            block.append(invoke(callSiteBinder.bind(compareBlockValue), "compareBlockValue", leftBlock, leftPosition, rightBlock, rightPosition));
-
-            LabelNode equal = new LabelNode("equal");
-            block.comment("if (compare != 0) return compare")
-                    .dup()
-                    .ifZeroGoto(equal)
-                    .retInt()
-                    .visitLabel(equal)
-                    .pop(int.class);
-
-            compareToMethod.getBody().append(block);
+            Variable comparison = body.declare("comparison" + i, boundMethodHandle(compareBlockValue).invoke(
+                    leftBlock,
+                    leftPosition,
+                    rightBlock,
+                    rightPosition));
+            body.append(IfStatement.builder()
+                    .condition(comparison.notEqual(constantInt(0)))
+                    .then(block(comparison.ret()))
+                    .build());
         }
 
         // values are equal
-        compareToMethod.getBody()
-                .push(0)
-                .retInt();
+        body.ret(constantInt(0));
     }
 
     private static final class PagesIndexComparatorCacheKey

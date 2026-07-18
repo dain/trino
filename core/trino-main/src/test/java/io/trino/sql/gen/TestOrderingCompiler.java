@@ -104,6 +104,26 @@ class TestOrderingCompiler
     }
 
     @Test
+    void testGeneratedComparatorsAreHidden()
+    {
+        OrderingCompiler compiler = new OrderingCompiler(TYPE_OPERATORS);
+        PageWithPositionComparator pageComparator = compiler.compilePageWithPositionComparator(
+                List.of(BIGINT),
+                List.of(0),
+                List.of(ASC_NULLS_FIRST));
+        PagesIndexComparator pagesIndexComparator = compiler.internalCompilePagesIndexOrdering(
+                        List.of(BIGINT),
+                        List.of(0),
+                        List.of(ASC_NULLS_FIRST))
+                .getComparator();
+
+        assertThat(pageComparator.getClass().isHidden()).isTrue();
+        assertThat(pageComparator.getClass().getPackageName()).isEqualTo(OrderingCompiler.class.getPackageName());
+        assertThat(pagesIndexComparator.getClass().isHidden()).isTrue();
+        assertThat(pagesIndexComparator.getClass().getPackageName()).isEqualTo(OrderingCompiler.class.getPackageName());
+    }
+
+    @Test
     void testCachesOwnKeysAndReuseGeneratedInstances()
     {
         OrderingCompiler compiler = new OrderingCompiler(TYPE_OPERATORS);
