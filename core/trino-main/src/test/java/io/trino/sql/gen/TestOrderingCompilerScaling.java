@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestOrderingCompilerScaling
 {
-    private static final int[] SORT_KEY_COUNTS = {0, 1, 8, 32, 64, 128};
+    private static final int[] SORT_KEY_COUNTS = {0, 1, 8, 32, 64, 128, 256, 257, 512, 1024};
 
     @Test
     public void testGeometricScalingFloor()
@@ -64,18 +64,24 @@ public class TestOrderingCompilerScaling
             assertThat(comparator).isNotInstanceOf(SimplePageWithPositionComparator.class);
             return comparator;
         });
+        assertThat(pagesIndexComparator.getClass().isHidden()).isTrue();
+        assertThat(pageComparator.getClass().isHidden()).isTrue();
 
-        Block valueBlock = new LongArrayBlock(2, Optional.empty(), new long[] {1, 2});
+        Block equalBlock = new LongArrayBlock(2, Optional.empty(), new long[] {1, 1});
         Block[] blocks = new Block[sortKeyCount];
-        Arrays.fill(blocks, valueBlock);
+        Arrays.fill(blocks, equalBlock);
+        if (sortKeyCount > 0) {
+            blocks[sortKeyCount - 1] = new LongArrayBlock(2, Optional.empty(), new long[] {1, 2});
+        }
         Page page = new Page(2, blocks);
         PagesIndex pagesIndex = new PagesIndex.TestingFactory(true).newPagesIndex(types, 2);
         pagesIndex.addPage(page);
 
+        int expectedComparison = sortKeyCount == 0 ? 0 : -1;
         assertThat(runStage(Stage.FIRST_PAGES_INDEX_ACCESS, sortKeyCount, () -> pagesIndexComparator.compareTo(pagesIndex, 0, 1)))
-                .isLessThanOrEqualTo(0);
+                .isEqualTo(expectedComparison);
         assertThat(runStage(Stage.FIRST_PAGE_ACCESS, sortKeyCount, () -> pageComparator.compareTo(page, 0, page, 1)))
-                .isLessThanOrEqualTo(0);
+                .isEqualTo(expectedComparison);
     }
 
     private static <T> T runStage(Stage stage, int sortKeyCount, CheckedSupplier<T> supplier)

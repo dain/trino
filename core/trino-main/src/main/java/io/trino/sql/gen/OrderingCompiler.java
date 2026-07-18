@@ -57,12 +57,14 @@ import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
@@ -70,6 +72,7 @@ public class OrderingCompiler
 {
     private static final Logger log = Logger.get(OrderingCompiler.class);
     private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+    private static final int MAX_SORT_KEYS_PER_METHOD = 256;
 
     private final NonEvictableLoadingCache<PagesIndexComparatorCacheKey, PagesIndexOrdering> pagesIndexOrderings = buildNonEvictableCache(
             CacheBuilder.newBuilder()
@@ -179,7 +182,81 @@ public class OrderingCompiler
 
         Variable rightBlockPosition = body.declare("rightBlockPosition", invokeStatic(SyntheticAddress.class, "decodePosition", int.class, rightPageAddress));
 
-        for (int i = 0; i < sortChannels.size(); i++) {
+        if (sortChannels.size() <= MAX_SORT_KEYS_PER_METHOD) {
+            generatePageIndexComparisons(
+                    body,
+                    pagesIndex,
+                    leftBlockIndex,
+                    leftBlockPosition,
+                    rightBlockIndex,
+                    rightBlockPosition,
+                    sortTypes,
+                    sortChannels,
+                    sortOrders,
+                    0,
+                    sortChannels.size());
+        }
+        else {
+            for (int start = 0; start < sortChannels.size(); start += MAX_SORT_KEYS_PER_METHOD) {
+                int end = Math.min(start + MAX_SORT_KEYS_PER_METHOD, sortChannels.size());
+                Parameter helperPagesIndex = arg("pagesIndex", PagesIndex.class);
+                Parameter helperLeftBlockIndex = arg("leftBlockIndex", int.class);
+                Parameter helperLeftBlockPosition = arg("leftBlockPosition", int.class);
+                Parameter helperRightBlockIndex = arg("rightBlockIndex", int.class);
+                Parameter helperRightBlockPosition = arg("rightBlockPosition", int.class);
+                MethodDefinition helper = classDefinition.method(
+                                "compareTo$" + start,
+                                int.class,
+                                helperPagesIndex,
+                                helperLeftBlockIndex,
+                                helperLeftBlockPosition,
+                                helperRightBlockIndex,
+                                helperRightBlockPosition)
+                        .access(PRIVATE);
+                generatePageIndexComparisons(
+                        helper.body(),
+                        helperPagesIndex,
+                        helperLeftBlockIndex,
+                        helperLeftBlockPosition,
+                        helperRightBlockIndex,
+                        helperRightBlockPosition,
+                        sortTypes,
+                        sortChannels,
+                        sortOrders,
+                        start,
+                        end);
+                helper.body().ret(constantInt(0));
+
+                appendComparison(body, compareToMethod.thisVariable().invokeSpecial(
+                        classDefinition.type(),
+                        helper.name(),
+                        helper.methodType(),
+                        pagesIndex,
+                        leftBlockIndex,
+                        leftBlockPosition,
+                        rightBlockIndex,
+                        rightBlockPosition));
+            }
+        }
+
+        // values are equal
+        body.ret(constantInt(0));
+    }
+
+    private void generatePageIndexComparisons(
+            CodeBlock.Builder body,
+            BytecodeExpression pagesIndex,
+            BytecodeExpression leftBlockIndex,
+            BytecodeExpression leftBlockPosition,
+            BytecodeExpression rightBlockIndex,
+            BytecodeExpression rightBlockPosition,
+            List<Type> sortTypes,
+            List<Integer> sortChannels,
+            List<SortOrder> sortOrders,
+            int start,
+            int end)
+    {
+        for (int i = start; i < end; i++) {
             int sortChannel = sortChannels.get(i);
             SortOrder sortOrder = sortOrders.get(i);
             Type sortType = sortTypes.get(i);
@@ -195,19 +272,12 @@ public class OrderingCompiler
                     .invoke("get", Object.class, rightBlockIndex)
                     .cast(Block.class);
 
-            Variable comparison = body.declare("comparison" + i, boundMethodHandle(compareBlockValue).invoke(
+            appendComparison(body, boundMethodHandle(compareBlockValue).invoke(
                     leftBlock,
                     leftBlockPosition,
                     rightBlock,
                     rightBlockPosition));
-            body.append(IfStatement.builder()
-                    .condition(comparison.notEqual(constantInt(0)))
-                    .then(block(comparison.ret()))
-                    .build());
         }
-
-        // values are equal
-        body.ret(constantInt(0));
     }
 
     private MethodHandle getBlockPositionOrderingOperator(SortOrder sortOrder, Type sortType)
@@ -268,7 +338,75 @@ public class OrderingCompiler
                 .access(PUBLIC);
         CodeBlock.Builder body = compareToMethod.body();
 
-        for (int i = 0; i < sortChannels.size(); i++) {
+        if (sortChannels.size() <= MAX_SORT_KEYS_PER_METHOD) {
+            generatePageComparisons(
+                    body,
+                    leftPage,
+                    leftPosition,
+                    rightPage,
+                    rightPosition,
+                    sortTypes,
+                    sortChannels,
+                    sortOrders,
+                    0,
+                    sortChannels.size());
+        }
+        else {
+            for (int start = 0; start < sortChannels.size(); start += MAX_SORT_KEYS_PER_METHOD) {
+                int end = Math.min(start + MAX_SORT_KEYS_PER_METHOD, sortChannels.size());
+                Parameter helperLeftPage = arg("leftPage", Page.class);
+                Parameter helperLeftPosition = arg("leftPosition", int.class);
+                Parameter helperRightPage = arg("rightPage", Page.class);
+                Parameter helperRightPosition = arg("rightPosition", int.class);
+                MethodDefinition helper = classDefinition.method(
+                                "compareTo$" + start,
+                                int.class,
+                                helperLeftPage,
+                                helperLeftPosition,
+                                helperRightPage,
+                                helperRightPosition)
+                        .access(PRIVATE);
+                generatePageComparisons(
+                        helper.body(),
+                        helperLeftPage,
+                        helperLeftPosition,
+                        helperRightPage,
+                        helperRightPosition,
+                        sortTypes,
+                        sortChannels,
+                        sortOrders,
+                        start,
+                        end);
+                helper.body().ret(constantInt(0));
+
+                appendComparison(body, compareToMethod.thisVariable().invokeSpecial(
+                        classDefinition.type(),
+                        helper.name(),
+                        helper.methodType(),
+                        leftPage,
+                        leftPosition,
+                        rightPage,
+                        rightPosition));
+            }
+        }
+
+        // values are equal
+        body.ret(constantInt(0));
+    }
+
+    private void generatePageComparisons(
+            CodeBlock.Builder body,
+            BytecodeExpression leftPage,
+            BytecodeExpression leftPosition,
+            BytecodeExpression rightPage,
+            BytecodeExpression rightPosition,
+            List<Type> sortTypes,
+            List<Integer> sortChannels,
+            List<SortOrder> sortOrders,
+            int start,
+            int end)
+    {
+        for (int i = start; i < end; i++) {
             int sortChannel = sortChannels.get(i);
             SortOrder sortOrder = sortOrders.get(i);
             Type sortType = sortTypes.get(i);
@@ -280,19 +418,23 @@ public class OrderingCompiler
             BytecodeExpression rightBlock = rightPage
                     .invoke("getBlock", Block.class, constantInt(sortChannel));
 
-            Variable comparison = body.declare("comparison" + i, boundMethodHandle(compareBlockValue).invoke(
+            appendComparison(body, boundMethodHandle(compareBlockValue).invoke(
                     leftBlock,
                     leftPosition,
                     rightBlock,
                     rightPosition));
-            body.append(IfStatement.builder()
-                    .condition(comparison.notEqual(constantInt(0)))
-                    .then(block(comparison.ret()))
-                    .build());
         }
+    }
 
-        // values are equal
-        body.ret(constantInt(0));
+    private static void appendComparison(CodeBlock.Builder body, BytecodeExpression comparisonExpression)
+    {
+        CodeBlock.Builder comparisonBlock = blockBuilder();
+        Variable comparison = comparisonBlock.declare("comparison", comparisonExpression);
+        comparisonBlock.append(IfStatement.builder()
+                .condition(comparison.notEqual(constantInt(0)))
+                .then(block(comparison.ret()))
+                .build());
+        body.append(comparisonBlock.build());
     }
 
     private static final class PagesIndexComparatorCacheKey
