@@ -61,7 +61,6 @@ import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Collections.nCopies;
-import static java.util.stream.Collectors.joining;
 
 public abstract class AbstractGreatestLeast
         extends SqlScalarFunction
@@ -120,9 +119,7 @@ public abstract class AbstractGreatestLeast
         List<Class<?>> accessibleTypes = javaTypes.stream()
                 .map(io.trino.sql.gen.ClassfileExpressionUtils::accessibleType)
                 .toList();
-        String javaTypeName = accessibleTypes.stream()
-                .map(Class::getSimpleName)
-                .collect(joining());
+        String javaTypeName = accessibleTypes.getFirst().getSimpleName() + accessibleTypes.size();
 
         ClassDefinition definition = ClassDefinition.define(ClassDesc.of(AbstractGreatestLeast.class.getPackageName() + "." + javaTypeName + "$" + functionName))
                 .access(PUBLIC, FINAL);

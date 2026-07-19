@@ -58,7 +58,7 @@ public class TestGreatestLeastGeneration
         Class<?> generatedClass = generated.generatedClass();
         assertThat(generatedClass.isHidden()).isTrue();
         assertThat(generatedClass.getPackageName()).isEqualTo(AbstractGreatestLeast.class.getPackageName());
-        assertThat(generatedClass.getSimpleName()).startsWith("LongLongLong$greatest/");
+        assertThat(generatedClass.getSimpleName()).startsWith("Long3$greatest/");
         assertThat(Arrays.stream(generatedClass.getDeclaredConstructors())
                 .map(Executable::getParameterTypes)
                 .flatMap(Arrays::stream)
