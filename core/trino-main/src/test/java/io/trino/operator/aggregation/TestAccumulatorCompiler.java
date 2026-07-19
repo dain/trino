@@ -16,6 +16,7 @@ package io.trino.operator.aggregation;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.airlift.units.Duration;
 import io.trino.operator.aggregation.state.StateCompiler;
 import io.trino.operator.window.InternalWindowIndex;
 import io.trino.server.PluginClassLoader;
@@ -39,6 +40,8 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
+import java.lang.ref.WeakReference;
+import java.util.List;
 import java.util.Optional;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
@@ -48,7 +51,9 @@ import static io.trino.operator.aggregation.AggregationFunctionAdapter.Aggregati
 import static io.trino.operator.aggregation.AggregationFunctionAdapter.normalizeInputMethod;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_PICOS;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.util.Reflection.methodHandle;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestAccumulatorCompiler
@@ -92,7 +97,33 @@ public class TestAccumulatorCompiler
         assertGenerateAccumulator(aggregation, stateInterface, specializedLoops);
     }
 
-    private static <S extends AccumulatorState, A> void assertGenerateAccumulator(Class<A> aggregation, Class<S> stateInterface, boolean specializedLoops)
+    @Test
+    public void testPluginClassLoaderIsCollectableAfterExecution()
+            throws Exception
+    {
+        List<WeakReference<?>> references = compileWithCollectablePluginClassLoader();
+        assertEventually(new Duration(10, SECONDS), () -> {
+            System.gc();
+            assertThat(references)
+                    .extracting(WeakReference::get)
+                    .containsOnlyNulls();
+        });
+    }
+
+    private static List<WeakReference<?>> compileWithCollectablePluginClassLoader()
+            throws Exception
+    {
+        TestingPluginClassLoader classLoader = new TestingPluginClassLoader();
+        Class<? extends AccumulatorState> stateInterface = classLoader.define(LongTimestampAggregationState.class).asSubclass(AccumulatorState.class);
+        Class<?> aggregation = classLoader.define(LongTimestampAggregation.class);
+        GeneratedClasses generatedClasses = assertGenerateAccumulator(aggregation, stateInterface, true);
+        return ImmutableList.of(
+                new WeakReference<>(classLoader),
+                new WeakReference<>(generatedClasses.accumulator()),
+                new WeakReference<>(generatedClasses.window()));
+    }
+
+    private static <S extends AccumulatorState, A> GeneratedClasses assertGenerateAccumulator(Class<A> aggregation, Class<S> stateInterface, boolean specializedLoops)
     {
         AccumulatorStateSerializer<S> stateSerializer = StateCompiler.generateStateSerializer(stateInterface);
         AccumulatorStateFactory<S> stateFactory = StateCompiler.generateStateFactory(stateInterface);
@@ -131,7 +162,12 @@ public class TestAccumulatorCompiler
                 BIGINT,
                 accumulatorFactory);
         assertThat(AggregationTestUtils.aggregation(aggregationFunction, createPage(1234))).isEqualTo(1234L);
+        return new GeneratedClasses(
+                accumulatorFactory.createAccumulator(ImmutableList.of()).getClass(),
+                windowAccumulator.getClass());
     }
+
+    private record GeneratedClasses(Class<?> accumulator, Class<?> window) {}
 
     private static Page createPage(int count)
     {

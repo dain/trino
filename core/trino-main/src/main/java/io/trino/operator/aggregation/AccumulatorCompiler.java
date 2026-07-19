@@ -13,18 +13,18 @@
  */
 package io.trino.operator.aggregation;
 
-import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.expression.BytecodeExpressions;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassCompiler;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Statement;
+import io.airlift.classfile.Variable;
 import io.trino.operator.UpdateMemory;
 import io.trino.operator.window.InternalWindowIndex;
 import io.trino.spi.Page;
@@ -44,10 +44,13 @@ import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
-import io.trino.sql.gen.Binding;
-import io.trino.sql.gen.CallSiteBinder;
-import io.trino.sql.gen.CompilerOperations;
 
+import java.lang.constant.ClassDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.DynamicCallSiteDesc;
+import java.lang.constant.MethodHandleDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -61,31 +64,37 @@ import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantLong;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantString;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.BytecodeExpressions.constantString;
+import static io.airlift.classfile.BytecodeExpressions.invokeDynamic;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.operator.aggregation.AggregationLoopBuilder.buildLoop;
 import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
-import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.isClassDumpEnabled;
-import static io.trino.util.CompilerUtils.makeClassName;
-import static java.lang.String.format;
+import static java.lang.constant.ConstantDescs.CD_CallSite;
+import static java.lang.constant.ConstantDescs.CD_MethodHandle;
+import static java.lang.constant.ConstantDescs.CD_MethodHandles_Lookup;
+import static java.lang.constant.ConstantDescs.CD_MethodType;
+import static java.lang.constant.ConstantDescs.CD_Object;
+import static java.lang.constant.ConstantDescs.CD_String;
+import static java.lang.constant.ConstantDescs.CD_void;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public final class AccumulatorCompiler
 {
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+
     private AccumulatorCompiler() {}
 
     public static AccumulatorFactory generateAccumulatorFactory(
@@ -94,21 +103,17 @@ public final class AccumulatorCompiler
             FunctionNullability functionNullability,
             boolean specializedLoops)
     {
-        // change types used in Aggregation methods to types used in the core Trino engine to simplify code generation
         implementation = normalizeAggregationMethods(implementation);
 
         List<Boolean> argumentNullable = functionNullability.getArgumentNullable()
                 .subList(0, functionNullability.getArgumentNullable().size() - implementation.getLambdaInterfaces().size());
 
         Constructor<? extends GroupedAccumulator> groupedAccumulatorConstructor = generateAccumulatorClass(
-                boundSignature,
                 GroupedAccumulator.class,
                 implementation,
                 argumentNullable,
                 specializedLoops);
-
         Constructor<? extends Accumulator> accumulatorConstructor = generateAccumulatorClass(
-                boundSignature,
                 Accumulator.class,
                 implementation,
                 argumentNullable,
@@ -120,7 +125,8 @@ public final class AccumulatorCompiler
                 nonNullArguments.add(argumentIndex);
             }
         }
-        Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor = generateAggregationMaskBuilder(nonNullArguments.stream().mapToInt(Integer::intValue).toArray());
+        Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor = generateAggregationMaskBuilder(
+                nonNullArguments.stream().mapToInt(Integer::intValue).toArray());
 
         return new CompiledAccumulatorFactory(
                 accumulatorConstructor,
@@ -130,54 +136,23 @@ public final class AccumulatorCompiler
     }
 
     private static <T> Constructor<? extends T> generateAccumulatorClass(
-            BoundSignature boundSignature,
             Class<T> accumulatorInterface,
             AggregationImplementation implementation,
             List<Boolean> argumentNullable,
             boolean specializedLoops)
     {
         boolean grouped = accumulatorInterface == GroupedAccumulator.class;
+        ClassDefinition definition = generatedClass(accumulatorInterface.getSimpleName())
+                .addInterface(accumulatorInterface);
 
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(boundSignature.getName().functionName() + accumulatorInterface.getSimpleName()),
-                type(Object.class),
-                type(accumulatorInterface));
-
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-
-        List<AccumulatorStateDescriptor<?>> stateDescriptors = implementation.getAccumulatorStateDescriptors();
-        List<StateFieldAndDescriptor> stateFieldAndDescriptors = new ArrayList<>();
-        for (int i = 0; i < stateDescriptors.size(); i++) {
-            stateFieldAndDescriptors.add(new StateFieldAndDescriptor(
-                    stateDescriptors.get(i),
-                    definition.declareField(a(PRIVATE, FINAL), "state_" + i, grouped ? GroupedAccumulatorState.class : AccumulatorState.class)));
-        }
-        List<FieldDefinition> stateFields = stateFieldAndDescriptors.stream()
+        List<StateFieldAndDescriptor> states = generateStateFields(definition, implementation, grouped);
+        List<FieldDefinition> stateFields = states.stream()
                 .map(StateFieldAndDescriptor::stateField)
                 .collect(toImmutableList());
+        List<FieldDefinition> lambdaProviderFields = generateLambdaProviderFields(definition, implementation.getLambdaInterfaces().size());
 
-        int lambdaCount = implementation.getLambdaInterfaces().size();
-        List<FieldDefinition> lambdaProviderFields = new ArrayList<>(lambdaCount);
-        for (int i = 0; i < lambdaCount; i++) {
-            lambdaProviderFields.add(definition.declareField(a(PRIVATE, FINAL), "lambdaProvider_" + i, Supplier.class));
-        }
-
-        // Generate constructors
-        generateConstructor(
-                definition,
-                stateFieldAndDescriptors,
-                lambdaProviderFields,
-                callSiteBinder,
-                grouped);
-        generateCopyConstructor(
-                definition,
-                stateFieldAndDescriptors,
-                lambdaProviderFields);
-
-        // Generate methods
-        generateCopy(definition, Accumulator.class);
-
+        generateConstructor(definition, states, lambdaProviderFields, grouped, true);
+        generateCopy(definition, states, lambdaProviderFields, Accumulator.class);
         generateAddInput(
                 definition,
                 specializedLoops,
@@ -185,41 +160,31 @@ public final class AccumulatorCompiler
                 argumentNullable,
                 lambdaProviderFields,
                 implementation.getInputFunction(),
-                callSiteBinder,
                 grouped);
         generateGetEstimatedSize(definition, stateFields);
 
         if (grouped) {
             generateSetGroupCount(definition, stateFields);
         }
-
         generateAddIntermediateAsCombine(
                 definition,
-                stateFieldAndDescriptors,
+                states,
                 lambdaProviderFields,
                 implementation.getCombineFunction(),
-                callSiteBinder,
                 grouped);
-
         if (grouped) {
-            generateGroupedEvaluateIntermediate(definition, stateFieldAndDescriptors, callSiteBinder, true);
-        }
-        else {
-            generateEvaluateIntermediate(definition, stateFieldAndDescriptors, callSiteBinder, true);
-        }
-
-        if (grouped) {
-            generateGroupedEvaluateFinal(definition, stateFields, implementation.getOutputFunction(), callSiteBinder);
-        }
-        else {
-            generateEvaluateFinal(definition, "evaluateFinal", true, stateFields, implementation.getOutputFunction(), callSiteBinder);
-        }
-
-        if (grouped) {
+            generateGroupedEvaluateIntermediate(definition, states);
+            generateGroupedEvaluateFinal(definition, stateFields, implementation.getOutputFunction());
             generatePrepareFinal(definition);
         }
+        else {
+            generateEvaluateIntermediate(definition, states);
+            generateEvaluateFinal(definition, "evaluateFinal", true, stateFields, implementation.getOutputFunction());
+        }
 
-        Class<? extends T> accumulatorClass = defineHiddenClass(definition, accumulatorInterface, callSiteBinder.getClassData());
+        Class<? extends T> accumulatorClass = HIDDEN_CLASS_DEFINER.defineUnit(
+                        ClassCompiler.forTarget(HIDDEN_CLASS_DEFINER.compilationTarget()).compileUnit(definition.build()))
+                .primaryClass(accumulatorInterface);
         try {
             return accumulatorClass.getConstructor(List.class);
         }
@@ -228,85 +193,81 @@ public final class AccumulatorCompiler
         }
     }
 
-    /**
-     * @return a factory for window accumulators with provided lambda parameter providers
-     */
     public static Function<List<Supplier<Object>>, WindowAccumulator> generateWindowAccumulatorClass(
             BoundSignature boundSignature,
             AggregationImplementation implementation,
             FunctionNullability functionNullability)
     {
-        var windowAccumulator = implementation.getWindowAccumulator();
+        Optional<Class<? extends WindowAccumulator>> windowAccumulator = implementation.getWindowAccumulator();
         if (windowAccumulator.isPresent()) {
-            return createWindowAccumulatorFactory(windowAccumulator.get());
+            return createWindowAccumulatorFactory(windowAccumulator.orElseThrow());
         }
 
-        // change types used in Aggregation methods to types used in the core Trino engine to simplify code generation
         implementation = normalizeAggregationMethods(implementation);
-
         List<Boolean> argumentNullable = functionNullability.getArgumentNullable()
                 .subList(0, functionNullability.getArgumentNullable().size() - implementation.getLambdaInterfaces().size());
 
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(boundSignature.getName().functionName() + WindowAccumulator.class.getSimpleName()),
-                type(Object.class),
-                type(WindowAccumulator.class));
-
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-
-        List<AccumulatorStateDescriptor<?>> stateDescriptors = implementation.getAccumulatorStateDescriptors();
-        List<StateFieldAndDescriptor> stateFieldAndDescriptors = new ArrayList<>();
-        for (int i = 0; i < stateDescriptors.size(); i++) {
-            stateFieldAndDescriptors.add(new StateFieldAndDescriptor(
-                    stateDescriptors.get(i),
-                    definition.declareField(a(PRIVATE, FINAL), "state_" + i, AccumulatorState.class)));
-        }
-        List<FieldDefinition> stateFields = stateFieldAndDescriptors.stream()
+        ClassDefinition definition = generatedClass(WindowAccumulator.class.getSimpleName())
+                .addInterface(WindowAccumulator.class);
+        List<StateFieldAndDescriptor> states = generateStateFields(definition, implementation, false);
+        List<FieldDefinition> stateFields = states.stream()
                 .map(StateFieldAndDescriptor::stateField)
                 .collect(toImmutableList());
+        List<FieldDefinition> lambdaProviderFields = generateLambdaProviderFields(definition, implementation.getLambdaInterfaces().size());
 
-        int lambdaCount = implementation.getLambdaInterfaces().size();
-        List<FieldDefinition> lambdaProviderFields = new ArrayList<>(lambdaCount);
-        for (int i = 0; i < lambdaCount; i++) {
-            lambdaProviderFields.add(definition.declareField(a(PRIVATE, FINAL), "lambdaProvider_" + i, Supplier.class));
-        }
-
-        // Generate constructor
-        generateWindowAccumulatorConstructor(
-                definition,
-                stateFieldAndDescriptors,
-                lambdaProviderFields,
-                callSiteBinder);
-        generateCopyConstructor(
-                definition,
-                stateFieldAndDescriptors,
-                lambdaProviderFields);
-
-        // Generate methods
-        generateCopy(definition, WindowAccumulator.class);
+        generateConstructor(definition, states, lambdaProviderFields, false, false);
+        generateCopy(definition, states, lambdaProviderFields, WindowAccumulator.class);
         generateAddInputWindowIndex(
                 definition,
                 stateFields,
                 argumentNullable,
                 lambdaProviderFields,
-                implementation.getInputFunction(),
-                callSiteBinder);
-
-        generateEvaluateFinal(definition, "output", false, stateFields, implementation.getOutputFunction(), callSiteBinder);
+                implementation.getInputFunction());
+        generateEvaluateFinal(definition, "output", false, stateFields, implementation.getOutputFunction());
         generateGetEstimatedSize(definition, stateFields);
 
-        Class<? extends WindowAccumulator> windowAccumulatorClass = defineHiddenClass(definition, WindowAccumulator.class, callSiteBinder.getClassData());
-        return createWindowAccumulatorFactory(windowAccumulatorClass);
+        Class<? extends WindowAccumulator> accumulatorClass = HIDDEN_CLASS_DEFINER.defineUnit(
+                        ClassCompiler.forTarget(HIDDEN_CLASS_DEFINER.compilationTarget()).compileUnit(definition.build()))
+                .primaryClass(WindowAccumulator.class);
+        return createWindowAccumulatorFactory(accumulatorClass);
     }
 
-    /**
-     * @return a factory for window accumulators with provided lambda parameter providers
-     */
+    private static ClassDefinition generatedClass(String name)
+    {
+        return ClassDefinition.define(ClassDesc.of(AccumulatorCompiler.class.getPackageName() + ".Generated" + name))
+                .access(PUBLIC, FINAL);
+    }
+
+    private static List<StateFieldAndDescriptor> generateStateFields(
+            ClassDefinition definition,
+            AggregationImplementation implementation,
+            boolean grouped)
+    {
+        List<StateFieldAndDescriptor> fields = new ArrayList<>();
+        List<AccumulatorStateDescriptor<?>> descriptors = implementation.getAccumulatorStateDescriptors();
+        for (int index = 0; index < descriptors.size(); index++) {
+            fields.add(new StateFieldAndDescriptor(
+                    descriptors.get(index),
+                    definition.field("stateSerializer_" + index, AccumulatorStateSerializer.class).access(PRIVATE, FINAL).build(),
+                    definition.field("stateFactory_" + index, AccumulatorStateFactory.class).access(PRIVATE, FINAL).build(),
+                    definition.field("state_" + index, grouped ? GroupedAccumulatorState.class : AccumulatorState.class).access(PRIVATE, FINAL).build()));
+        }
+        return fields;
+    }
+
+    private static List<FieldDefinition> generateLambdaProviderFields(ClassDefinition definition, int lambdaCount)
+    {
+        List<FieldDefinition> fields = new ArrayList<>(lambdaCount);
+        for (int index = 0; index < lambdaCount; index++) {
+            fields.add(definition.field("lambdaProvider_" + index, Supplier.class).access(PRIVATE, FINAL).build());
+        }
+        return fields;
+    }
+
     private static Function<List<Supplier<Object>>, WindowAccumulator> createWindowAccumulatorFactory(Class<? extends WindowAccumulator> windowAccumulator)
     {
         try {
-            var constructor = windowAccumulator.getConstructor(List.class);
+            Constructor<? extends WindowAccumulator> constructor = windowAccumulator.getConstructor(List.class);
             return lambdaProviders -> {
                 try {
                     return constructor.newInstance(lambdaProviders);
@@ -320,7 +281,7 @@ public final class AccumulatorCompiler
         }
 
         try {
-            var constructor = windowAccumulator.getConstructor();
+            Constructor<? extends WindowAccumulator> constructor = windowAccumulator.getConstructor();
             return _ -> {
                 try {
                     return constructor.newInstance();
@@ -332,608 +293,531 @@ public final class AccumulatorCompiler
         }
         catch (ReflectiveOperationException _) {
         }
-        throw new RuntimeException(format("Window accumulator class %s does not have a constructor with a single List argument or a no-argument constructor", windowAccumulator.getName()));
+        throw new RuntimeException("Window accumulator class %s does not have a constructor with a single List argument or a no-argument constructor"
+                .formatted(windowAccumulator.getName()));
     }
 
-    private static void generateWindowAccumulatorConstructor(
+    private static void generateConstructor(
             ClassDefinition definition,
-            List<StateFieldAndDescriptor> stateFieldAndDescriptors,
+            List<StateFieldAndDescriptor> states,
             List<FieldDefinition> lambdaProviderFields,
-            CallSiteBinder callSiteBinder)
+            boolean grouped,
+            boolean requireLambdaProviders)
     {
-        Parameter lambdaProviders = arg("lambdaProviders", type(List.class, Supplier.class));
-        MethodDefinition method = definition.declareConstructor(
-                a(PUBLIC),
-                lambdaProviders);
+        Parameter lambdaProviders = arg("lambdaProviders", List.class);
+        MethodDefinition constructor = definition.constructor(lambdaProviders).access(PUBLIC);
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
 
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
+        body.invokeSuperConstructor();
+        if (requireLambdaProviders) {
+            body.append(generateRequireNonNull(lambdaProviders, "lambdaProviders is null"));
+        }
+        for (StateFieldAndDescriptor state : states) {
+            body.append(thisVariable.setField(
+                            state.stateSerializerField(),
+                            boundConstant(state.descriptor().getSerializer(), AccumulatorStateSerializer.class)))
+                    .append(generateRequireNonNull(thisVariable, state.stateSerializerField()))
+                    .append(thisVariable.setField(
+                            state.stateFactoryField(),
+                            boundConstant(state.descriptor().getFactory(), AccumulatorStateFactory.class)))
+                    .append(generateRequireNonNull(thisVariable, state.stateFactoryField()));
 
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-        initializeStateFields(method, stateFieldAndDescriptors, callSiteBinder, false);
-        initializeLambdaProviderFields(method, lambdaProviderFields, lambdaProviders);
+            BytecodeExpression stateFactory = thisVariable.getField(state.stateFactoryField());
+            BytecodeExpression stateInstance = stateFactory.invoke(
+                    grouped ? "createGroupedState" : "createSingleState",
+                    AccumulatorState.class);
+            body.append(thisVariable.setField(state.stateField(), stateInstance.cast(state.stateField().type())))
+                    .append(generateRequireNonNull(thisVariable, state.stateField()));
+        }
+
+        for (int index = 0; index < lambdaProviderFields.size(); index++) {
+            FieldDefinition field = lambdaProviderFields.get(index);
+            body.append(thisVariable.setField(field, lambdaProviders.invoke("get", Object.class, constantInt(index)).cast(Supplier.class)))
+                    .append(generateRequireNonNull(thisVariable, field));
+        }
         body.ret();
+    }
+
+    private static void generateCopy(
+            ClassDefinition definition,
+            List<StateFieldAndDescriptor> states,
+            List<FieldDefinition> lambdaProviderFields,
+            Class<?> returnType)
+    {
+        // A hidden class cannot name itself in a method descriptor, so pass the source as Object.
+        Parameter sourceObject = arg("sourceObject", Object.class);
+        MethodDefinition constructor = definition.constructor(sourceObject).access(PRIVATE);
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
+        body.invokeSuperConstructor();
+        body.append(generateRequireNonNull(sourceObject, "sourceObject is null"));
+        Variable source = body.declare("source", sourceObject.cast(definition.type()));
+
+        for (StateFieldAndDescriptor state : states) {
+            body.append(thisVariable.setField(state.stateSerializerField(), source.getField(state.stateSerializerField())))
+                    .append(generateRequireNonNull(thisVariable, state.stateSerializerField()))
+                    .append(thisVariable.setField(state.stateFactoryField(), source.getField(state.stateFactoryField())))
+                    .append(generateRequireNonNull(thisVariable, state.stateFactoryField()))
+                    .append(thisVariable.setField(
+                            state.stateField(),
+                            source.getField(state.stateField())
+                                    .invoke("copy", AccumulatorState.class)
+                                    .cast(state.stateField().type())))
+                    .append(generateRequireNonNull(thisVariable, state.stateField()));
+        }
+        for (FieldDefinition field : lambdaProviderFields) {
+            body.append(thisVariable.setField(field, source.getField(field)))
+                    .append(generateRequireNonNull(thisVariable, field));
+        }
+        body.ret();
+
+        MethodDefinition copy = definition.method("copy", returnType).access(PUBLIC);
+        copy.body().ret(newInstance(
+                definition.type(),
+                MethodTypeDesc.of(CD_void, CD_Object),
+                copy.thisVariable().cast(Object.class))
+                .cast(returnType));
     }
 
     private static void generateGetEstimatedSize(ClassDefinition definition, List<FieldDefinition> stateFields)
     {
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "getEstimatedSize", type(long.class));
-        Variable estimatedSize = method.getScope().declareVariable(long.class, "estimatedSize");
-        method.getBody().append(estimatedSize.set(constantLong(0L)));
-
+        MethodDefinition method = definition.method("getEstimatedSize", long.class).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable estimatedSize = body.declare("estimatedSize", constantLong(0));
         for (FieldDefinition stateField : stateFields) {
-            method.getBody()
-                    .append(estimatedSize.set(
-                            BytecodeExpressions.add(
-                                    estimatedSize,
-                                    method.getThis().getField(stateField).invoke("getEstimatedSize", long.class))));
+            body.append(estimatedSize.set(
+                    estimatedSize.add(method.thisVariable().getField(stateField).invoke("getEstimatedSize", long.class))));
         }
-        method.getBody().append(estimatedSize.ret());
+        body.ret(estimatedSize);
     }
 
     private static void generateSetGroupCount(ClassDefinition definition, List<FieldDefinition> stateFields)
     {
         Parameter groupCount = arg("groupCount", int.class);
-
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "setGroupCount", type(void.class), groupCount);
-        BytecodeBlock body = method.getBody();
+        MethodDefinition method = definition.method("setGroupCount", void.class, groupCount).access(PUBLIC);
         for (FieldDefinition stateField : stateFields) {
-            BytecodeExpression state = method.getScope().getThis().getField(stateField);
-            body.append(state.invoke("ensureCapacity", void.class, groupCount));
+            method.body().append(method.thisVariable().getField(stateField).invoke("ensureCapacity", void.class, groupCount));
         }
-        body.ret();
+        method.body().ret();
     }
 
     private static void generateAddInput(
             ClassDefinition definition,
             boolean specializedLoops,
-            List<FieldDefinition> stateField,
+            List<FieldDefinition> stateFields,
             List<Boolean> argumentNullable,
             List<FieldDefinition> lambdaProviderFields,
             MethodHandle inputFunction,
-            CallSiteBinder callSiteBinder,
             boolean grouped)
     {
-        ImmutableList.Builder<Parameter> parameters = ImmutableList.builder();
+        List<Parameter> parameters = new ArrayList<>();
+        Parameter groupIds = null;
         if (grouped) {
-            parameters.add(arg("groupIds", int[].class));
+            groupIds = arg("groupIds", int[].class);
+            parameters.add(groupIds);
         }
         Parameter arguments = arg("arguments", Page.class);
-        parameters.add(arguments);
         Parameter mask = arg("mask", AggregationMask.class);
+        parameters.add(arguments);
         parameters.add(mask);
 
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "addInput", type(void.class), parameters.build());
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-
-        List<Variable> parameterVariables = new ArrayList<>();
-        for (int i = 0; i < argumentNullable.size(); i++) {
-            parameterVariables.add(scope.declareVariable(Block.class, "block" + i));
+        MethodDefinition method = definition.method("addInput", void.class, parameters.toArray(Parameter[]::new)).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        List<Variable> blocks = new ArrayList<>();
+        for (int index = 0; index < argumentNullable.size(); index++) {
+            blocks.add(body.declare("block" + index, arguments.invoke("getBlock", Block.class, constantInt(index))));
         }
 
-        // Get all parameter blocks
-        for (int i = 0; i < parameterVariables.size(); i++) {
-            if (isClassDumpEnabled()) {
-                body.comment("%s = arguments.getBlock(%d);", parameterVariables.get(i).getName(), i);
+        body.append(generateInputForLoop(
+                        specializedLoops,
+                        method.thisVariable(),
+                        stateFields,
+                        inputFunction,
+                        blocks,
+                        lambdaProviderFields,
+                        mask,
+                        Optional.ofNullable(groupIds)))
+                .ret();
+    }
+
+    private static CodeBlock generateInputForLoop(
+            boolean specializedLoops,
+            Variable thisVariable,
+            List<FieldDefinition> stateFields,
+            MethodHandle inputFunction,
+            List<Variable> parameterVariables,
+            List<FieldDefinition> lambdaProviderFields,
+            Parameter mask,
+            Optional<Parameter> groupIds)
+    {
+        if (specializedLoops) {
+            MethodHandle mainLoop = buildLoop(inputFunction, stateFields.size(), parameterVariables.size(), groupIds.isPresent());
+            List<BytecodeExpression> parameters = new ArrayList<>();
+            parameters.add(mask);
+            groupIds.ifPresent(parameters::add);
+            for (FieldDefinition stateField : stateFields) {
+                parameters.add(thisVariable.getField(stateField));
             }
-            body.append(parameterVariables.get(i).set(arguments.invoke("getBlock", Block.class, constantInt(i))));
+            parameters.addAll(parameterVariables);
+            for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
+                parameters.add(thisVariable.getField(lambdaProviderField).invoke("get", Object.class));
+            }
+            return block(boundMethodHandle(mainLoop).invoke(parameters.toArray(BytecodeExpression[]::new)));
         }
 
-        BytecodeBlock block = generateInputForLoop(
-                specializedLoops,
-                stateField,
-                inputFunction,
-                scope,
-                parameterVariables,
-                lambdaProviderFields,
-                mask,
-                callSiteBinder,
-                grouped);
+        CodeBlock.Builder body = blockBuilder();
+        Variable position = body.declare(int.class, "position");
+        Variable rows = body.declare(int.class, "rows");
+        Variable selectedPositions = body.declare(int[].class, "selectedPositions");
+        Variable selectedPosition = body.declare(int.class, "selectedPosition");
 
-        body.append(block);
-        body.ret();
+        Statement selectAllLoop = ForLoop.builder()
+                .initialize(blockBuilder()
+                        .append(rows.set(mask.invoke("getPositionCount", int.class)))
+                        .append(position.set(constantInt(0)))
+                        .build())
+                .condition(position.lessThan(rows))
+                .update(position.increment())
+                .body(generateInvokeInputFunction(
+                        thisVariable,
+                        stateFields,
+                        position,
+                        parameterVariables,
+                        lambdaProviderFields,
+                        inputFunction,
+                        groupIds))
+                .build();
+
+        Statement selectedLoop = ForLoop.builder()
+                .initialize(blockBuilder()
+                        .append(rows.set(mask.invoke("getSelectedPositionCount", int.class)))
+                        .append(selectedPositions.set(mask.invoke("getSelectedPositions", int[].class)))
+                        .append(position.set(constantInt(0)))
+                        .build())
+                .condition(position.lessThan(rows))
+                .update(position.increment())
+                .body(blockBuilder()
+                        .append(selectedPosition.set(selectedPositions.getElement(position)))
+                        .append(generateInvokeInputFunction(
+                                thisVariable,
+                                stateFields,
+                                selectedPosition,
+                                parameterVariables,
+                                lambdaProviderFields,
+                                inputFunction,
+                                groupIds))
+                        .build())
+                .build();
+
+        body.append(IfStatement.builder()
+                .condition(mask.invoke("isSelectAll", boolean.class))
+                .then(selectAllLoop)
+                .otherwise(selectedLoop)
+                .build());
+        return body.build();
+    }
+
+    private static CodeBlock generateInvokeInputFunction(
+            Variable thisVariable,
+            List<FieldDefinition> stateFields,
+            Variable position,
+            List<Variable> parameterVariables,
+            List<FieldDefinition> lambdaProviderFields,
+            MethodHandle inputFunction,
+            Optional<Parameter> groupIds)
+    {
+        CodeBlock.Builder body = blockBuilder().comment("Call input function with unpacked Block arguments");
+        if (groupIds.isPresent()) {
+            for (FieldDefinition stateField : stateFields) {
+                body.append(thisVariable.getField(stateField).invoke(
+                        "setGroupId",
+                        void.class,
+                        groupIds.orElseThrow().getElement(position)));
+            }
+        }
+
+        List<BytecodeExpression> parameters = new ArrayList<>();
+        for (FieldDefinition stateField : stateFields) {
+            parameters.add(thisVariable.getField(stateField));
+        }
+        for (Variable variable : parameterVariables) {
+            parameters.add(variable.invoke("getUnderlyingValueBlock", ValueBlock.class));
+            parameters.add(variable.invoke("getUnderlyingValuePosition", int.class, position));
+        }
+        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
+            parameters.add(thisVariable.getField(lambdaProviderField).invoke("get", Object.class));
+        }
+        body.append(boundMethodHandle(inputFunction).invoke(parameters.toArray(BytecodeExpression[]::new)));
+        return body.build();
     }
 
     private static void generateAddInputWindowIndex(
             ClassDefinition definition,
-            List<FieldDefinition> stateField,
+            List<FieldDefinition> stateFields,
             List<Boolean> argumentNullable,
             List<FieldDefinition> lambdaProviderFields,
-            MethodHandle inputFunction,
-            CallSiteBinder callSiteBinder)
+            MethodHandle inputFunction)
     {
-        // TODO: implement masking based on maskChannel field once Window Functions support DISTINCT arguments to the functions.
-
         Parameter index = arg("index", WindowIndex.class);
         Parameter startPosition = arg("startPosition", int.class);
         Parameter endPosition = arg("endPosition", int.class);
+        MethodDefinition method = definition.method("addInput", void.class, index, startPosition, endPosition).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable position = body.declare(int.class, "position");
 
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC),
-                "addInput",
-                type(void.class),
-                ImmutableList.of(index, startPosition, endPosition));
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-
-        Variable position = scope.declareVariable(int.class, "position");
-
-        // input parameters
-        Variable inputBlockPosition = scope.declareVariable(int.class, "inputBlockPosition");
-        List<Variable> inputBlockVariables = new ArrayList<>();
-        for (int i = 0; i < argumentNullable.size(); i++) {
-            inputBlockVariables.add(scope.declareVariable(Block.class, "inputBlock" + i));
+        CodeBlock.Builder invokeInput = blockBuilder();
+        Variable inputBlockPosition = invokeInput.declare(
+                "inputBlockPosition",
+                index.cast(InternalWindowIndex.class).invoke("getRawBlockPosition", int.class, position));
+        List<Variable> inputBlocks = new ArrayList<>();
+        for (int channel = 0; channel < argumentNullable.size(); channel++) {
+            inputBlocks.add(invokeInput.declare(
+                    "inputBlock" + channel,
+                    index.cast(InternalWindowIndex.class).invoke("getRawBlock", Block.class, constantInt(channel), position)));
         }
 
-        Binding binding = callSiteBinder.bind(inputFunction);
-        BytecodeBlock invokeInputFunction = new BytecodeBlock();
-        // WindowIndex is built on PagesIndex, which simply wraps Blocks
-        // and currently does not understand ValueBlocks.
-        // Until PagesIndex is updated to understand ValueBlocks, the
-        // input function parameters must be directly unwrapped to ValueBlocks.
-        invokeInputFunction.append(inputBlockPosition.set(index.cast(InternalWindowIndex.class).invoke("getRawBlockPosition", int.class, position)));
-        for (int i = 0; i < inputBlockVariables.size(); i++) {
-            invokeInputFunction.append(inputBlockVariables.get(i).set(index.cast(InternalWindowIndex.class).invoke("getRawBlock", Block.class, constantInt(i), position)));
+        List<BytecodeExpression> parameters = new ArrayList<>();
+        for (FieldDefinition stateField : stateFields) {
+            parameters.add(method.thisVariable().getField(stateField));
         }
-        invokeInputFunction.append(invoke(
-                binding,
-                "addInput",
-                getInvokeFunctionOnWindowIndexParameters(
-                        scope.getThis(),
-                        stateField,
-                        inputBlockPosition,
-                        inputBlockVariables,
-                        lambdaProviderFields)));
+        for (Variable inputBlock : inputBlocks) {
+            parameters.add(inputBlock.invoke("getUnderlyingValueBlock", ValueBlock.class));
+            parameters.add(inputBlock.invoke("getUnderlyingValuePosition", int.class, inputBlockPosition));
+        }
+        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
+            parameters.add(method.thisVariable().getField(lambdaProviderField).invoke("get", Object.class));
+        }
+        invokeInput.append(boundMethodHandle(inputFunction).invoke(parameters.toArray(BytecodeExpression[]::new)));
 
-        body.append(new ForLoop()
+        body.append(ForLoop.builder()
                         .initialize(position.set(startPosition))
-                        .condition(BytecodeExpressions.lessThanOrEqual(position, endPosition))
+                        .condition(position.lessThanOrEqual(endPosition))
                         .update(position.increment())
-                        .body(new IfStatement()
+                        .body(IfStatement.builder()
                                 .condition(anyParametersAreNull(argumentNullable, index, position))
-                                .ifFalse(invokeInputFunction)))
+                                .otherwise(invokeInput.build())
+                                .build())
+                        .build())
                 .ret();
     }
 
     private static BytecodeExpression anyParametersAreNull(
             List<Boolean> argumentNullable,
-            Variable index,
+            Parameter index,
             Variable position)
     {
         BytecodeExpression isNull = constantFalse();
         for (int inputChannel = 0; inputChannel < argumentNullable.size(); inputChannel++) {
             if (!argumentNullable.get(inputChannel)) {
-                isNull = BytecodeExpressions.or(isNull, index.invoke("isNull", boolean.class, constantInt(inputChannel), position));
+                isNull = isNull.or(index.invoke("isNull", boolean.class, constantInt(inputChannel), position));
             }
         }
-
         return isNull;
-    }
-
-    private static List<BytecodeExpression> getInvokeFunctionOnWindowIndexParameters(
-            Variable thisVariable,
-            List<FieldDefinition> stateField,
-            Variable inputBlockPosition,
-            List<Variable> inputBlockVariables,
-            List<FieldDefinition> lambdaProviderFields)
-    {
-        List<BytecodeExpression> expressions = new ArrayList<>();
-
-        // state parameters
-        for (FieldDefinition field : stateField) {
-            expressions.add(thisVariable.getField(field));
-        }
-
-        // input parameters
-        for (Variable blockVariable : inputBlockVariables) {
-            expressions.add(blockVariable.invoke("getUnderlyingValueBlock", ValueBlock.class));
-            expressions.add(blockVariable.invoke("getUnderlyingValuePosition", int.class, inputBlockPosition));
-        }
-
-        // lambda parameters
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            expressions.add(thisVariable.getField(lambdaProviderField)
-                    .invoke("get", Object.class));
-        }
-
-        return expressions;
-    }
-
-    private static BytecodeBlock generateInputForLoop(
-            boolean specializedLoops,
-            List<FieldDefinition> stateField,
-            MethodHandle inputFunction,
-            Scope scope,
-            List<Variable> parameterVariables,
-            List<FieldDefinition> lambdaProviderFields,
-            Variable mask,
-            CallSiteBinder callSiteBinder,
-            boolean grouped)
-    {
-        if (specializedLoops) {
-            BytecodeBlock newBlock = new BytecodeBlock();
-            Variable thisVariable = scope.getThis();
-
-            MethodHandle mainLoop = buildLoop(inputFunction, stateField.size(), parameterVariables.size(), grouped);
-
-            ImmutableList.Builder<BytecodeExpression> parameters = ImmutableList.builder();
-            parameters.add(mask);
-            if (grouped) {
-                parameters.add(scope.getVariable("groupIds"));
-            }
-            for (FieldDefinition fieldDefinition : stateField) {
-                parameters.add(thisVariable.getField(fieldDefinition));
-            }
-            parameters.addAll(parameterVariables);
-            for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-                parameters.add(scope.getThis().getField(lambdaProviderField)
-                        .invoke("get", Object.class));
-            }
-
-            newBlock.append(invoke(callSiteBinder.bind(mainLoop), "mainLoop", parameters.build()));
-            return newBlock;
-        }
-
-        // For-loop over rows
-        Variable positionVariable = scope.declareVariable(int.class, "position");
-        Variable rowsVariable = scope.declareVariable(int.class, "rows");
-        Variable selectedPositionsArrayVariable = scope.declareVariable(int[].class, "selectedPositionsArray");
-        Variable selectedPositionVariable = scope.declareVariable(int.class, "selectedPosition");
-
-        BytecodeBlock block = new BytecodeBlock()
-                .initializeVariable(rowsVariable)
-                .initializeVariable(selectedPositionVariable)
-                .initializeVariable(positionVariable);
-
-        ForLoop selectAllLoop = new ForLoop()
-                .initialize(new BytecodeBlock()
-                        .append(rowsVariable.set(mask.invoke("getPositionCount", int.class)))
-                        .append(positionVariable.set(constantInt(0))))
-                .condition(BytecodeExpressions.lessThan(positionVariable, rowsVariable))
-                .update(new BytecodeBlock().incrementVariable(positionVariable, (byte) 1))
-                .body(generateInvokeInputFunction(
-                        scope,
-                        stateField,
-                        positionVariable,
-                        parameterVariables,
-                        lambdaProviderFields,
-                        inputFunction,
-                        callSiteBinder,
-                        grouped));
-
-        ForLoop selectedPositionsLoop = new ForLoop()
-                .initialize(new BytecodeBlock()
-                        .append(rowsVariable.set(mask.invoke("getSelectedPositionCount", int.class)))
-                        .append(selectedPositionsArrayVariable.set(mask.invoke("getSelectedPositions", int[].class)))
-                        .append(positionVariable.set(constantInt(0))))
-                .condition(BytecodeExpressions.lessThan(positionVariable, rowsVariable))
-                .update(new BytecodeBlock().incrementVariable(positionVariable, (byte) 1))
-                .body(new BytecodeBlock()
-                        .append(selectedPositionVariable.set(selectedPositionsArrayVariable.getElement(positionVariable)))
-                        .append(generateInvokeInputFunction(
-                                scope,
-                                stateField,
-                                selectedPositionVariable,
-                                parameterVariables,
-                                lambdaProviderFields,
-                                inputFunction,
-                                callSiteBinder,
-                                grouped)));
-
-        block.append(new IfStatement()
-                .condition(mask.invoke("isSelectAll", boolean.class))
-                .ifTrue(selectAllLoop)
-                .ifFalse(selectedPositionsLoop));
-
-        return block;
-    }
-
-    private static BytecodeBlock generateInvokeInputFunction(
-            Scope scope,
-            List<FieldDefinition> stateField,
-            Variable position,
-            List<Variable> parameterVariables,
-            List<FieldDefinition> lambdaProviderFields,
-            MethodHandle inputFunction,
-            CallSiteBinder callSiteBinder,
-            boolean grouped)
-    {
-        BytecodeBlock block = new BytecodeBlock();
-
-        if (grouped) {
-            generateSetGroupIdFromGroupIds(scope, stateField, block, position);
-        }
-
-        block.comment("Call input function with unpacked Block arguments");
-
-        List<BytecodeExpression> parameters = new ArrayList<>();
-
-        // state parameters
-        for (FieldDefinition field : stateField) {
-            parameters.add(scope.getThis().getField(field));
-        }
-
-        // input parameters
-        for (Variable variable : parameterVariables) {
-            parameters.add(variable.invoke("getUnderlyingValueBlock", ValueBlock.class));
-            parameters.add(variable.invoke("getUnderlyingValuePosition", int.class, position));
-        }
-
-        // lambda parameters
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            parameters.add(scope.getThis().getField(lambdaProviderField)
-                    .invoke("get", Object.class));
-        }
-
-        block.append(invoke(callSiteBinder.bind(inputFunction), "input", parameters));
-        return block;
     }
 
     private static void generateAddIntermediateAsCombine(
             ClassDefinition definition,
-            List<StateFieldAndDescriptor> stateFieldAndDescriptors,
+            List<StateFieldAndDescriptor> states,
             List<FieldDefinition> lambdaProviderFields,
             Optional<MethodHandle> combineFunction,
-            CallSiteBinder callSiteBinder,
             boolean grouped)
     {
-        MethodDefinition method = declareAddIntermediate(definition, grouped);
+        List<Parameter> parameters = new ArrayList<>();
+        Parameter groupIds = null;
+        if (grouped) {
+            groupIds = arg("groupIds", int[].class);
+            parameters.add(groupIds);
+        }
+        Parameter block = arg("block", Block.class);
+        parameters.add(block);
+        MethodDefinition method = definition.method("addIntermediate", void.class, parameters.toArray(Parameter[]::new)).access(PUBLIC);
         if (combineFunction.isEmpty()) {
-            method.getBody()
-                    .append(newInstance(UnsupportedOperationException.class, constantString("Aggregation is not decomposable")))
-                    .throwObject();
+            method.body().throwObject(newInstance(
+                    UnsupportedOperationException.class,
+                    constantString("Aggregation is not decomposable")));
             return;
         }
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
 
-        int stateCount = stateFieldAndDescriptors.size();
+        CodeBlock.Builder body = method.body();
         List<Variable> scratchStates = new ArrayList<>();
-        for (int i = 0; i < stateCount; i++) {
-            Class<?> scratchStateClass = AccumulatorState.class;
-            scratchStates.add(scope.declareVariable(scratchStateClass, "scratchState_" + i));
+        for (int index = 0; index < states.size(); index++) {
+            scratchStates.add(body.declare(AccumulatorState.class, "scratchState_" + index));
         }
 
-        List<Variable> block;
-        if (stateCount == 1) {
-            block = ImmutableList.of(scope.getVariable("block"));
+        List<BytecodeExpression> blocks = new ArrayList<>();
+        if (states.size() == 1) {
+            blocks.add(block);
         }
         else {
-            Variable fields = scope.declareVariable("fields", body, invokeStatic(RowBlock.class, "getRowFieldsFromBlock", List.class, scope.getVariable("block")));
-
-            block = new ArrayList<>();
-            for (int i = 0; i < stateCount; i++) {
-                block.add(scope.declareVariable("columnBlock_" + i, body, fields.invoke("get", Object.class, constantInt(i)).cast(Block.class)));
+            Variable fields = body.declare("fields", invokeStatic(RowBlock.class, "getRowFieldsFromBlock", List.class, block));
+            for (int index = 0; index < states.size(); index++) {
+                blocks.add(body.declare(
+                        "columnBlock_" + index,
+                        fields.invoke("get", Object.class, constantInt(index)).cast(Block.class)));
             }
         }
 
-        Variable position = scope.declareVariable(int.class, "position");
-        for (int i = 0; i < stateCount; i++) {
-            AccumulatorStateDescriptor<?> stateDescriptor = stateFieldAndDescriptors.get(i).descriptor();
-            if (isClassDumpEnabled()) {
-                body.comment(format("scratchState_%s = stateFactory_%s.createSingleState();", i, i));
-            }
-            body.append(loadConstant(callSiteBinder, stateDescriptor.getFactory(), AccumulatorStateFactory.class))
-                    .invokeInterface(AccumulatorStateFactory.class, "createSingleState", AccumulatorState.class)
-                    .checkCast(scratchStates.get(i).getType())
-                    .putVariable(scratchStates.get(i));
+        for (int index = 0; index < states.size(); index++) {
+            body.append(scratchStates.get(index).set(
+                    method.thisVariable().getField(states.get(index).stateFactoryField())
+                            .invoke("createSingleState", AccumulatorState.class)));
         }
 
-        List<FieldDefinition> stateFields = stateFieldAndDescriptors.stream()
-                .map(StateFieldAndDescriptor::stateField)
-                .collect(toImmutableList());
-
-        BytecodeBlock loopBody = new BytecodeBlock();
-
-        loopBody.comment("combine(state_0, state_1, ... scratchState_0, scratchState_1, ... lambda_0, lambda_1, ...)");
-        if (grouped) {
-            Variable groupIds = scope.getVariable("groupIds");
-            for (FieldDefinition stateField : stateFields) {
-                loopBody.append(thisVariable.getField(stateField).invoke("setGroupId", void.class, groupIds.getElement(position)));
-            }
-        }
-        for (int i = 0; i < stateCount; i++) {
-            BytecodeExpression stateSerializer = loadConstant(callSiteBinder, stateFieldAndDescriptors.get(i).descriptor().getSerializer(), AccumulatorStateSerializer.class);
-            loopBody.append(stateSerializer.invoke("deserialize", void.class, block.get(i), position, scratchStates.get(i).cast(AccumulatorState.class)));
-        }
+        Variable position = body.declare(int.class, "position");
+        CodeBlock.Builder loopBody = blockBuilder();
         List<BytecodeExpression> combineArguments = new ArrayList<>();
-        for (FieldDefinition stateField : stateFields) {
-            combineArguments.add(thisVariable.getField(stateField));
+        for (StateFieldAndDescriptor state : states) {
+            BytecodeExpression stateInstance = method.thisVariable().getField(state.stateField());
+            if (groupIds != null) {
+                loopBody.append(stateInstance.invoke("setGroupId", void.class, groupIds.getElement(position)));
+            }
+            combineArguments.add(stateInstance);
         }
-        for (int i = 0; i < stateCount; i++) {
-            combineArguments.add(scratchStates.get(i));
+        for (int index = 0; index < states.size(); index++) {
+            StateFieldAndDescriptor state = states.get(index);
+            loopBody.append(method.thisVariable().getField(state.stateSerializerField()).invoke(
+                    "deserialize",
+                    void.class,
+                    blocks.get(index),
+                    position,
+                    scratchStates.get(index)));
+            combineArguments.add(scratchStates.get(index));
         }
         for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            combineArguments.add(scope.getThis().getField(lambdaProviderField)
-                    .invoke("get", Object.class));
+            combineArguments.add(method.thisVariable().getField(lambdaProviderField).invoke("get", Object.class));
         }
-        loopBody.append(invoke(callSiteBinder.bind(combineFunction.get()), "combine", combineArguments));
+        loopBody.append(boundMethodHandle(combineFunction.orElseThrow()).invoke(combineArguments.toArray(BytecodeExpression[]::new)));
 
-        body.append(generateBlockNonNullPositionForLoop(scope, position, loopBody))
+        Variable rows = body.declare("rows", block.invoke("getPositionCount", int.class));
+        body.append(ForLoop.builder()
+                        .initialize(position.set(constantInt(0)))
+                        .condition(position.lessThan(rows))
+                        .update(position.increment())
+                        .body(IfStatement.builder()
+                                .condition(block.invoke("isNull", boolean.class, position))
+                                .otherwise(loopBody.build())
+                                .build())
+                        .build())
                 .ret();
     }
 
-    private static void generateSetGroupIdFromGroupIds(Scope scope, List<FieldDefinition> stateFields, BytecodeBlock block, Variable position)
-    {
-        Variable groupIds = scope.getVariable("groupIds");
-        for (FieldDefinition stateField : stateFields) {
-            BytecodeExpression state = scope.getThis().getField(stateField);
-            block.append(state.invoke("setGroupId", void.class, groupIds.getElement(position)));
-        }
-    }
-
-    private static MethodDefinition declareAddIntermediate(ClassDefinition definition, boolean grouped)
-    {
-        ImmutableList.Builder<Parameter> parameters = ImmutableList.builder();
-        if (grouped) {
-            parameters.add(arg("groupIds", int[].class));
-        }
-        parameters.add(arg("block", Block.class));
-
-        return definition.declareMethod(
-                a(PUBLIC),
-                "addIntermediate",
-                type(void.class),
-                parameters.build());
-    }
-
-    // Generates a for-loop with a local variable named "position" defined, with the current position in the block,
-    // loopBody will only be executed for non-null positions in the Block
-    private static BytecodeBlock generateBlockNonNullPositionForLoop(Scope scope, Variable positionVariable, BytecodeBlock loopBody)
-    {
-        Variable rowsVariable = scope.declareVariable(int.class, "rows");
-        Variable blockVariable = scope.getVariable("block");
-
-        BytecodeBlock block = new BytecodeBlock()
-                .append(blockVariable)
-                .invokeInterface(Block.class, "getPositionCount", int.class)
-                .putVariable(rowsVariable);
-
-        IfStatement ifStatement = new IfStatement("if(!block.isNull(position))")
-                .condition(new BytecodeBlock()
-                        .append(blockVariable)
-                        .append(positionVariable)
-                        .invokeInterface(Block.class, "isNull", boolean.class, int.class))
-                .ifFalse(loopBody);
-
-        block.append(new ForLoop()
-                .initialize(positionVariable.set(constantInt(0)))
-                .condition(new BytecodeBlock()
-                        .append(positionVariable)
-                        .append(rowsVariable)
-                        .invokeStatic(CompilerOperations.class, "lessThan", boolean.class, int.class, int.class))
-                .update(new BytecodeBlock().incrementVariable(positionVariable, (byte) 1))
-                .body(ifStatement));
-
-        return block;
-    }
-
-    private static void generateGroupedEvaluateIntermediate(ClassDefinition definition, List<StateFieldAndDescriptor> stateFieldAndDescriptors, CallSiteBinder callSiteBinder, boolean decomposable)
+    private static void generateGroupedEvaluateIntermediate(
+            ClassDefinition definition,
+            List<StateFieldAndDescriptor> states)
     {
         Parameter groupId = arg("groupId", int.class);
         Parameter out = arg("out", BlockBuilder.class);
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "evaluateIntermediate", type(void.class), groupId, out);
+        MethodDefinition method = definition.method("evaluateIntermediate", void.class, groupId, out).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
 
-        if (!decomposable) {
-            method.getBody()
-                    .append(newInstance(UnsupportedOperationException.class, constantString("Aggregation is not decomposable")))
-                    .throwObject();
-            return;
+        for (StateFieldAndDescriptor state : states) {
+            body.append(method.thisVariable().getField(state.stateField()).invoke("setGroupId", void.class, groupId));
         }
-
-        Variable thisVariable = method.getThis();
-        BytecodeBlock body = method.getBody();
-
-        if (stateFieldAndDescriptors.size() == 1) {
-            BytecodeExpression stateSerializer = loadConstant(callSiteBinder, getOnlyElement(stateFieldAndDescriptors).descriptor().getSerializer(), AccumulatorStateSerializer.class);
-            BytecodeExpression state = thisVariable.getField(getOnlyElement(stateFieldAndDescriptors).stateField());
-
-            body.append(state.invoke("setGroupId", void.class, groupId))
-                    .append(stateSerializer.invoke("serialize", void.class, state.cast(AccumulatorState.class), out))
-                    .ret();
-        }
-        else {
-            for (StateFieldAndDescriptor stateFieldAndDescriptor : stateFieldAndDescriptors) {
-                BytecodeExpression state = thisVariable.getField(stateFieldAndDescriptor.stateField());
-                body.append(state.invoke("setGroupId", void.class, groupId));
-            }
-
-            generateSerializeState(definition, stateFieldAndDescriptors, callSiteBinder, out, thisVariable, body);
-            body.ret();
-        }
+        generateEvaluateIntermediate(definition, states, method, out);
     }
 
-    private static void generateEvaluateIntermediate(ClassDefinition definition, List<StateFieldAndDescriptor> stateFieldAndDescriptors, CallSiteBinder callSiteBinder, boolean decomposable)
+    private static void generateEvaluateIntermediate(
+            ClassDefinition definition,
+            List<StateFieldAndDescriptor> states)
     {
         Parameter out = arg("out", BlockBuilder.class);
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC),
-                "evaluateIntermediate",
-                type(void.class),
-                out);
+        MethodDefinition method = definition.method("evaluateIntermediate", void.class, out).access(PUBLIC);
+        generateEvaluateIntermediate(definition, states, method, out);
+    }
 
-        if (!decomposable) {
-            method.getBody()
-                    .append(newInstance(UnsupportedOperationException.class, constantString("Aggregation is not decomposable")))
-                    .throwObject();
+    private static void generateEvaluateIntermediate(
+            ClassDefinition definition,
+            List<StateFieldAndDescriptor> states,
+            MethodDefinition method,
+            Parameter out)
+    {
+        CodeBlock.Builder body = method.body();
+        if (states.size() == 1) {
+            StateFieldAndDescriptor state = getOnlyElement(states);
+            body.append(method.thisVariable().getField(state.stateSerializerField()).invoke(
+                            "serialize",
+                            void.class,
+                            method.thisVariable().getField(state.stateField()).cast(AccumulatorState.class),
+                            out))
+                    .ret();
             return;
         }
 
-        Variable thisVariable = method.getThis();
-        BytecodeBlock body = method.getBody();
-
-        if (stateFieldAndDescriptors.size() == 1) {
-            BytecodeExpression stateSerializer = loadConstant(callSiteBinder, getOnlyElement(stateFieldAndDescriptors).descriptor().getSerializer(), AccumulatorStateSerializer.class);
-            BytecodeExpression state = thisVariable.getField(getOnlyElement(stateFieldAndDescriptors).stateField());
-
-            body.append(stateSerializer.invoke("serialize", void.class, state.cast(AccumulatorState.class), out))
-                    .ret();
-        }
-        else {
-            generateSerializeState(definition, stateFieldAndDescriptors, callSiteBinder, out, thisVariable, body);
-            body.ret();
-        }
+        MethodDefinition serializeState = generateSerializeStateMethod(definition, states);
+        BytecodeExpression rowEntryBuilder = generateRowValueBuilder(definition, serializeState, method.thisVariable());
+        body.append(out.cast(RowBlockBuilder.class).invoke("buildEntry", void.class, rowEntryBuilder)).ret();
     }
 
-    private static void generateSerializeState(ClassDefinition definition, List<StateFieldAndDescriptor> stateFieldAndDescriptors, CallSiteBinder callSiteBinder, Parameter out, Variable thisVariable, BytecodeBlock body)
+    private static MethodDefinition generateSerializeStateMethod(
+            ClassDefinition definition,
+            List<StateFieldAndDescriptor> states)
     {
-        MethodDefinition serializeState = generateSerializeStateMethod(definition, stateFieldAndDescriptors, callSiteBinder);
-
-        BytecodeExpression rowEntryBuilder = generateMetafactory(RowValueBuilder.class, serializeState, ImmutableList.of(thisVariable));
-        body.append(out.cast(RowBlockBuilder.class).invoke("buildEntry", void.class, rowEntryBuilder));
-    }
-
-    private static MethodDefinition generateSerializeStateMethod(ClassDefinition definition, List<StateFieldAndDescriptor> stateFieldAndDescriptors, CallSiteBinder callSiteBinder)
-    {
-        Parameter fieldBuilders = arg("fieldBuilders", type(List.class, BlockBuilder.class));
-        // public so the LambdaCapture bootstrap can find it with findVirtual
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "serializeState", type(void.class), fieldBuilders);
-
-        Variable thisVariable = method.getThis();
-        BytecodeBlock body = method.getBody();
-
-        for (int i = 0; i < stateFieldAndDescriptors.size(); i++) {
-            StateFieldAndDescriptor stateFieldAndDescriptor = stateFieldAndDescriptors.get(i);
-            BytecodeExpression stateSerializer = loadConstant(callSiteBinder, stateFieldAndDescriptor.descriptor().getSerializer(), AccumulatorStateSerializer.class);
-            BytecodeExpression state = thisVariable.getField(stateFieldAndDescriptor.stateField());
-            BytecodeExpression fieldBuilder = fieldBuilders.invoke("get", Object.class, constantInt(i)).cast(BlockBuilder.class);
-            body.append(stateSerializer.invoke("serialize", void.class, state.cast(AccumulatorState.class), fieldBuilder));
+        Parameter fieldBuilders = arg("fieldBuilders", List.class);
+        MethodDefinition method = definition.method("serializeState", void.class, fieldBuilders).access(PRIVATE);
+        for (int index = 0; index < states.size(); index++) {
+            StateFieldAndDescriptor state = states.get(index);
+            BytecodeExpression fieldBuilder = fieldBuilders.invoke("get", Object.class, constantInt(index)).cast(BlockBuilder.class);
+            method.body().append(method.thisVariable().getField(state.stateSerializerField()).invoke(
+                    "serialize",
+                    void.class,
+                    method.thisVariable().getField(state.stateField()).cast(AccumulatorState.class),
+                    fieldBuilder));
         }
-        body.ret();
+        method.body().ret();
         return method;
+    }
+
+    private static BytecodeExpression generateRowValueBuilder(
+            ClassDefinition definition,
+            MethodDefinition targetMethod,
+            BytecodeExpression thisVariable)
+    {
+        MethodTypeDesc samMethodType = MethodTypeDesc.of(CD_void, classDesc(List.class));
+        MethodHandleDesc target = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.VIRTUAL,
+                definition.type(),
+                targetMethod.name(),
+                targetMethod.methodType());
+        MethodTypeDesc metafactoryType = MethodTypeDesc.of(
+                CD_CallSite,
+                CD_MethodHandles_Lookup,
+                CD_String,
+                CD_MethodType,
+                CD_MethodType,
+                CD_MethodHandle,
+                CD_MethodType);
+        DirectMethodHandleDesc metafactory = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                classDesc(LambdaMetafactory.class),
+                "metafactory",
+                metafactoryType);
+        DynamicCallSiteDesc callSite = DynamicCallSiteDesc.of(
+                metafactory,
+                "build",
+                MethodTypeDesc.of(classDesc(RowValueBuilder.class), definition.type()),
+                samMethodType,
+                target,
+                samMethodType);
+        return invokeDynamic(callSite, thisVariable);
     }
 
     private static void generateGroupedEvaluateFinal(
             ClassDefinition definition,
             List<FieldDefinition> stateFields,
-            MethodHandle outputFunction,
-            CallSiteBinder callSiteBinder)
+            MethodHandle outputFunction)
     {
         Parameter groupId = arg("groupId", int.class);
         Parameter out = arg("out", BlockBuilder.class);
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "evaluateFinal", type(void.class), groupId, out);
-
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
-
-        List<BytecodeExpression> states = new ArrayList<>();
-
+        MethodDefinition method = definition.method("evaluateFinal", void.class, groupId, out).access(PUBLIC);
+        List<BytecodeExpression> parameters = new ArrayList<>();
         for (FieldDefinition stateField : stateFields) {
-            BytecodeExpression state = thisVariable.getField(stateField);
-            body.append(state.invoke("setGroupId", void.class, groupId));
-            states.add(state);
+            BytecodeExpression state = method.thisVariable().getField(stateField);
+            method.body().append(state.invoke("setGroupId", void.class, groupId));
+            parameters.add(state);
         }
-
-        body.comment("output(state_0, state_1, ..., out)");
-        List<BytecodeExpression> outputArguments = new ArrayList<>(states);
-        outputArguments.add(out);
-        body.append(invoke(callSiteBinder.bind(outputFunction), "output", outputArguments));
-
-        body.ret();
+        parameters.add(out);
+        method.body().append(boundMethodHandle(outputFunction).invoke(parameters.toArray(BytecodeExpression[]::new))).ret();
     }
 
     private static void generateEvaluateFinal(
@@ -941,174 +825,45 @@ public final class AccumulatorCompiler
             String methodName,
             boolean acceptUpdateMemory,
             List<FieldDefinition> stateFields,
-            MethodHandle outputFunction,
-            CallSiteBinder callSiteBinder)
+            MethodHandle outputFunction)
     {
         Parameter out = arg("out", BlockBuilder.class);
-        List<Parameter> parameters = new ArrayList<>();
-        parameters.add(out);
+        List<Parameter> methodParameters = new ArrayList<>();
+        methodParameters.add(out);
         if (acceptUpdateMemory) {
-            // the callback is only used by accumulators that move data while producing final output
-            parameters.add(arg("updateMemory", UpdateMemory.class));
+            methodParameters.add(arg("updateMemory", UpdateMemory.class));
         }
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC),
-                methodName,
-                type(void.class),
-                parameters);
-
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
-
-        List<BytecodeExpression> states = new ArrayList<>();
-
+        MethodDefinition method = definition.method(methodName, void.class, methodParameters.toArray(Parameter[]::new)).access(PUBLIC);
+        List<BytecodeExpression> parameters = new ArrayList<>();
         for (FieldDefinition stateField : stateFields) {
-            BytecodeExpression state = thisVariable.getField(stateField);
-            states.add(state);
+            parameters.add(method.thisVariable().getField(stateField));
         }
-
-        body.comment("output(state_0, state_1, ..., out)");
-        List<BytecodeExpression> outputArguments = new ArrayList<>(states);
-        outputArguments.add(out);
-        body.append(invoke(callSiteBinder.bind(outputFunction), "output", outputArguments));
-
-        body.ret();
+        parameters.add(out);
+        method.body().append(boundMethodHandle(outputFunction).invoke(parameters.toArray(BytecodeExpression[]::new))).ret();
     }
 
     private static void generatePrepareFinal(ClassDefinition definition)
     {
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC),
-                "prepareFinal",
-                type(void.class),
-                arg("updateMemory", UpdateMemory.class));
-        method.getBody().ret();
+        definition.method("prepareFinal", void.class, arg("updateMemory", UpdateMemory.class)).access(PUBLIC).body().ret();
     }
 
-    private static void generateConstructor(
-            ClassDefinition definition,
-            List<StateFieldAndDescriptor> stateFieldAndDescriptors,
-            List<FieldDefinition> lambdaProviderFields,
-            CallSiteBinder callSiteBinder,
-            boolean grouped)
+    private static BytecodeExpression generateRequireNonNull(Variable variable, FieldDefinition field)
     {
-        Parameter lambdaProviders = arg("lambdaProviders", type(List.class, Supplier.class));
-        MethodDefinition method = definition.declareConstructor(
-                a(PUBLIC),
-                lambdaProviders);
-
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
-        body.append(generateRequireNotNull(lambdaProviders));
-        initializeStateFields(method, stateFieldAndDescriptors, callSiteBinder, grouped);
-        initializeLambdaProviderFields(method, lambdaProviderFields, lambdaProviders);
-
-        body.ret();
+        return generateRequireNonNull(variable.getField(field), field.name() + " is null");
     }
 
-    private static void initializeStateFields(
-            MethodDefinition method,
-            List<StateFieldAndDescriptor> stateFieldAndDescriptors,
-            CallSiteBinder callSiteBinder,
-            boolean grouped)
+    private static BytecodeExpression generateRequireNonNull(BytecodeExpression expression, String message)
     {
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
-
-        for (StateFieldAndDescriptor fieldAndDescriptor : stateFieldAndDescriptors) {
-            // the serializer and factory are class data constants; only the state instance lives in a field
-            FieldDefinition stateField = fieldAndDescriptor.stateField();
-            BytecodeExpression stateFactory = loadConstant(callSiteBinder, fieldAndDescriptor.descriptor().getFactory(), AccumulatorStateFactory.class);
-            BytecodeExpression createStateInstance = stateFactory.invoke(grouped ? "createGroupedState" : "createSingleState", AccumulatorState.class);
-            body.append(thisVariable.setField(stateField, createStateInstance.cast(stateField.getType())));
-            body.append(generateRequireNotNull(thisVariable, stateField));
-        }
-    }
-
-    private static void initializeLambdaProviderFields(MethodDefinition method, List<FieldDefinition> lambdaProviderFields, Parameter lambdaProviders)
-    {
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
-
-        for (int i = 0; i < lambdaProviderFields.size(); i++) {
-            body.append(thisVariable.setField(
-                    lambdaProviderFields.get(i),
-                    lambdaProviders.invoke("get", Object.class, constantInt(i))
-                            .cast(Supplier.class)));
-            body.append(generateRequireNotNull(thisVariable, lambdaProviderFields.get(i)));
-        }
-    }
-
-    private static void generateCopyConstructor(
-            ClassDefinition definition,
-            List<StateFieldAndDescriptor> stateFieldAndDescriptors,
-            List<FieldDefinition> lambdaProviderFields)
-    {
-        // The accumulator is a hidden class, which cannot appear in the descriptors of its
-        // own declared methods, so the source is passed as Object and cast in the body
-        Parameter sourceArgument = arg("source", Object.class);
-        MethodDefinition method = definition.declareConstructor(
-                a(PUBLIC),
-                sourceArgument);
-
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
-        body.append(generateRequireNotNull(sourceArgument));
-        Variable source = method.getScope().declareVariable(definition.getType(), "typedSource");
-        body.append(source.set(sourceArgument.cast(definition.getType())));
-
-        for (StateFieldAndDescriptor descriptor : stateFieldAndDescriptors) {
-            FieldDefinition stateField = descriptor.stateField();
-            body.append(thisVariable.setField(stateField, source.getField(stateField).invoke("copy", AccumulatorState.class).cast(stateField.getType())));
-            body.append(generateRequireNotNull(thisVariable, stateField));
-        }
-
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            body.append(thisVariable.setField(lambdaProviderField, source.getField(lambdaProviderField)));
-            body.append(generateRequireNotNull(thisVariable, lambdaProviderField));
-        }
-
-        body.ret();
-    }
-
-    private static void generateCopy(ClassDefinition definition, Class<?> returnType)
-    {
-        MethodDefinition copy = definition.declareMethod(a(PUBLIC), "copy", type(returnType));
-        copy.getBody()
-                // cast the result so the verifier never checks assignability of the hidden
-                // class, which it can only do by resolving the class name
-                .append(newInstance(definition.getType(), copy.getScope().getThis().cast(Object.class)).cast(returnType).ret());
-    }
-
-    private static BytecodeExpression generateRequireNotNull(Variable variable)
-    {
-        return generateRequireNotNull(variable, variable.getName() + " is null");
-    }
-
-    private static BytecodeExpression generateRequireNotNull(Variable variable, FieldDefinition field)
-    {
-        return generateRequireNotNull(variable.getField(field), field.getName() + " is null");
-    }
-
-    private static BytecodeExpression generateRequireNotNull(BytecodeExpression expression, String message)
-    {
-        return invokeStatic(Objects.class, "requireNonNull", Object.class, expression.cast(Object.class), constantString(message))
-                .cast(expression.getType());
+        return invokeStatic(
+                Objects.class,
+                "requireNonNull",
+                Object.class,
+                expression.cast(Object.class),
+                constantString(message)).cast(expression.type());
     }
 
     private static AggregationImplementation normalizeAggregationMethods(AggregationImplementation implementation)
     {
-        // change aggregations state variables to simply AccumulatorState to avoid any class loader issues in generated code
         int lambdaParameterCount = implementation.getLambdaInterfaces().size();
         AggregationImplementation.Builder builder = AggregationImplementation.builder();
         builder.inputFunction(normalizeParameters(implementation.getInputFunction(), lambdaParameterCount));
@@ -1125,27 +880,33 @@ public final class AccumulatorCompiler
     private static MethodHandle normalizeParameters(MethodHandle function, int lambdaParameterCount)
     {
         Class<?>[] parameterTypes = function.type().parameterArray();
-        for (int i = 0; i < parameterTypes.length; i++) {
-            Class<?> parameterType = parameterTypes[i];
+        for (int index = 0; index < parameterTypes.length; index++) {
+            Class<?> parameterType = parameterTypes[index];
             if (AccumulatorState.class.isAssignableFrom(parameterType)) {
-                parameterTypes[i] = AccumulatorState.class;
+                parameterTypes[index] = AccumulatorState.class;
             }
             else if (ValueBlock.class.isAssignableFrom(parameterType)) {
-                parameterTypes[i] = ValueBlock.class;
+                parameterTypes[index] = ValueBlock.class;
             }
         }
-        for (int i = parameterTypes.length - lambdaParameterCount; i < parameterTypes.length; i++) {
-            parameterTypes[i] = Object.class;
+        for (int index = parameterTypes.length - lambdaParameterCount; index < parameterTypes.length; index++) {
+            parameterTypes[index] = Object.class;
         }
         MethodType newType = MethodType.methodType(function.type().returnType(), parameterTypes);
         return MethodHandles.explicitCastArguments(function, newType);
     }
 
-    private record StateFieldAndDescriptor(AccumulatorStateDescriptor<?> descriptor, FieldDefinition stateField)
+    private record StateFieldAndDescriptor(
+            AccumulatorStateDescriptor<?> descriptor,
+            FieldDefinition stateSerializerField,
+            FieldDefinition stateFactoryField,
+            FieldDefinition stateField)
     {
         private StateFieldAndDescriptor
         {
             requireNonNull(descriptor, "descriptor is null");
+            requireNonNull(stateSerializerField, "stateSerializerField is null");
+            requireNonNull(stateFactoryField, "stateFactoryField is null");
             requireNonNull(stateField, "stateField is null");
         }
     }

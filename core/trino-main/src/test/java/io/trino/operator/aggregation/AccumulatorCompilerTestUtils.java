@@ -104,6 +104,27 @@ public final class AccumulatorCompilerTestUtils
         return new TestAggregation(signature(1, false), implementation, nullability(1, false));
     }
 
+    public static TestAggregation wideStateAggregation(int stateCount)
+    {
+        if (stateCount < 1) {
+            throw new IllegalArgumentException("stateCount must be at least one");
+        }
+
+        MethodHandle input = MethodHandles.dropArguments(INPUT, 1, nCopies(stateCount - 1, LongState.class));
+        MethodHandle combine = MethodHandles.dropArguments(COMBINE, 1, nCopies(stateCount - 1, LongState.class));
+        combine = MethodHandles.dropArguments(combine, combine.type().parameterCount(), nCopies(stateCount - 1, LongState.class));
+        MethodHandle output = MethodHandles.dropArguments(OUTPUT, 1, nCopies(stateCount - 1, LongState.class));
+
+        AggregationImplementation.Builder implementation = AggregationImplementation.builder()
+                .inputFunction(input)
+                .combineFunction(combine)
+                .outputFunction(output);
+        for (int index = 0; index < stateCount; index++) {
+            implementation.accumulatorStateDescriptor(LongState.class, STATE_SERIALIZER, STATE_FACTORY);
+        }
+        return new TestAggregation(signature(1, false), implementation.build(), nullability(1, false));
+    }
+
     private static BoundSignature signature(int argumentCount, boolean lambda)
     {
         ImmutableList.Builder<io.trino.spi.type.Type> arguments = ImmutableList.builder();

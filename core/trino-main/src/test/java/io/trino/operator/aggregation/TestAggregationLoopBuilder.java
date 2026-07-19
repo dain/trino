@@ -14,6 +14,7 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.units.Duration;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.IntArrayBlock;
@@ -31,13 +32,16 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
 import static io.trino.operator.aggregation.AggregationLoopBuilder.buildLoop;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.invoke.MethodHandles.lookup;
 import static java.lang.invoke.MethodType.methodType;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -138,11 +142,81 @@ public class TestAggregationLoopBuilder
     }
 
     @Test
-    public void testLegacyGeneratedTopology()
+    public void testGeneratedTopology()
     {
         Class<?> generatedClass = lookup().revealDirect(loop).getDeclaringClass();
-        assertThat(generatedClass.isHidden()).isFalse();
-        assertThat(generatedClass.getClassLoader()).isNotSameAs(AggregationLoopBuilder.class.getClassLoader());
+        assertThat(generatedClass.isHidden()).isTrue();
+        assertThat(generatedClass.getPackageName()).isEqualTo(AggregationLoopBuilder.class.getPackageName());
+        assertThat(generatedClass.getClassLoader()).isSameAs(AggregationLoopBuilder.class.getClassLoader());
+    }
+
+    @Test
+    public void testSevenChannelGenerationAndFirstExecution()
+            throws Throwable
+    {
+        MethodHandle input = INPUT_FUNCTION;
+        for (int channel = 2; channel < 7; channel++) {
+            input = java.lang.invoke.MethodHandles.dropArguments(input, input.type().parameterCount() - 2, ValueBlock.class, int.class);
+        }
+
+        MethodHandle inputFunction = input;
+        MethodHandle generatedLoop = atStage("GENERATE_DEFINE", () -> buildLoop(inputFunction, 1, 7, false));
+        InvocationList state = new InvocationList();
+        ValueBlock block = new IntArrayBlock(1, Optional.empty(), new int[] {1});
+        atStage("FIRST_EXECUTION", () -> {
+            generatedLoop.invokeWithArguments(
+                    AggregationMask.createSelectAll(1),
+                    state,
+                    block,
+                    block,
+                    block,
+                    block,
+                    block,
+                    block,
+                    block,
+                    LAMBDA_A,
+                    LAMBDA_B);
+            return null;
+        });
+        assertThat(state.getInvocations()).hasSize(1);
+    }
+
+    @Test
+    public void testGeneratedLoopIsCollectable()
+            throws Throwable
+    {
+        WeakReference<Class<?>> generatedClass = compileCollectableLoop();
+        assertEventually(new Duration(10, SECONDS), () -> {
+            System.gc();
+            assertThat(generatedClass.get()).isNull();
+        });
+    }
+
+    private static WeakReference<Class<?>> compileCollectableLoop()
+            throws Throwable
+    {
+        MethodHandle generatedLoop = buildLoop(INPUT_FUNCTION, 1, 2, false);
+        InvocationList state = new InvocationList();
+        ValueBlock block = new IntArrayBlock(1, Optional.empty(), new int[] {1});
+        generatedLoop.invokeExact(
+                AggregationMask.createSelectAll(1),
+                state,
+                (Block) block,
+                (Block) block,
+                LAMBDA_A,
+                LAMBDA_B);
+        return new WeakReference<>(lookup().revealDirect(generatedLoop).getDeclaringClass());
+    }
+
+    private static <T> T atStage(String stage, CheckedSupplier<T> supplier)
+            throws Throwable
+    {
+        try {
+            return supplier.get();
+        }
+        catch (Throwable throwable) {
+            throw new AssertionError("stage=" + stage, throwable);
+        }
     }
 
     private static InvocationList buildExpectedInvocation(TestParameter keyBlock, TestParameter valueBlock, AggregationMask mask)
@@ -166,6 +240,13 @@ public class TestAggregationLoopBuilder
     }
 
     private record TestParameter(Block inputBlock, ValueBlock invokedBlock, int[] invokedPositions) {}
+
+    @FunctionalInterface
+    private interface CheckedSupplier<T>
+    {
+        T get()
+                throws Throwable;
+    }
 
     public static void input(
             @AggregationState InvocationList invocationList,

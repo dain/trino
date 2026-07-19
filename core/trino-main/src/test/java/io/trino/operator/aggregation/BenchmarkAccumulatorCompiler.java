@@ -97,6 +97,12 @@ public class BenchmarkAccumulatorCompiler
     }
 
     @Benchmark
+    public Accumulator copy()
+    {
+        return specializedAccumulator.copy();
+    }
+
+    @Benchmark
     public Accumulator addInputSpecialized()
     {
         specializedAccumulator.addInput(page, mask);
