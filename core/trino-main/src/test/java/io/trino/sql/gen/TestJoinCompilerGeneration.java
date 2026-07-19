@@ -22,13 +22,13 @@ import io.trino.operator.join.JoinHashSupplier;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.LookupSourceSupplier;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.MethodTooLargeException;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
@@ -37,6 +37,7 @@ import java.util.OptionalInt;
 
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
 import static io.trino.operator.SyntheticAddress.encodeSyntheticAddress;
+import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.sql.gen.JoinCompilerTestUtils.bigintTypes;
 import static io.trino.sql.gen.JoinCompilerTestUtils.block;
 import static io.trino.sql.gen.JoinCompilerTestUtils.channelIndexes;
@@ -54,7 +55,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TestJoinCompilerGeneration
 {
     @Test
-    void testLegacyGeneratedTopologyAndCacheOwnership()
+    void testGeneratedTopologyAndCacheOwnership()
     {
         JoinCompiler compiler = new JoinCompiler(new TypeOperators());
 
@@ -62,10 +63,10 @@ class TestJoinCompilerGeneration
         JoinCompiler.PagesHashStrategyFactory secondHashFactory = compiler.compilePagesHashStrategyFactory(bigintTypes(1), channelIndexes(1));
         Class<?> hashStrategyClass = generatedClass(firstHashFactory);
         assertThat(generatedClass(secondHashFactory)).isSameAs(hashStrategyClass);
-        assertThat(hashStrategyClass.isHidden()).isFalse();
+        assertThat(hashStrategyClass.isHidden()).isTrue();
         assertThat(hashStrategyClass).isAssignableTo(PagesHashStrategy.class);
-        assertThat(hashStrategyClass.getPackageName()).isEqualTo("io.trino.$gen");
-        assertThat(hashStrategyClass.getClassLoader()).isInstanceOf(DynamicClassLoader.class);
+        assertThat(hashStrategyClass.getPackageName()).isEqualTo(JoinCompiler.class.getPackageName());
+        assertThat(hashStrategyClass.getClassLoader()).isSameAs(JoinCompiler.class.getClassLoader());
 
         JoinCompiler.LookupSourceSupplierFactory firstLookupFactory = compiler.compileLookupSourceFactory(bigintTypes(1), channelIndexes(1), java.util.OptionalInt.empty(), java.util.Optional.empty());
         JoinCompiler.LookupSourceSupplierFactory secondLookupFactory = compiler.compileLookupSourceFactory(bigintTypes(1), channelIndexes(1), java.util.OptionalInt.empty(), java.util.Optional.empty());
@@ -184,23 +185,27 @@ class TestJoinCompilerGeneration
     }
 
     @Test
-    void testLegacyScalingBoundary()
+    void testScalingPastLegacyBoundary()
             throws Throwable
     {
         JoinCompiler compiler = new JoinCompiler(new TypeOperators());
-        JoinCompiler.PagesHashStrategyFactory factory = atStage("GENERATE_DEFINE channels=523", () -> compiler.compilePagesHashStrategyFactory(bigintTypes(523), channelIndexes(523)));
-        PagesHashStrategy strategy = atStage("CONSTRUCT channels=523", () -> createStrategy(factory, 523, 1));
-        atStage("FIRST_EXECUTION channels=523", () -> {
-            assertThat(strategy.hashPosition(0, 0)).isEqualTo(strategy.hashRow(0, page(523, 1)));
+        JoinCompiler.PagesHashStrategyFactory factory = atStage("GENERATE_DEFINE channels=524", () -> compiler.compilePagesHashStrategyFactory(bigintTypes(524), channelIndexes(524)));
+        PagesHashStrategy strategy = atStage("CONSTRUCT channels=524", () -> createStrategy(factory, 524, 1));
+        atStage("FIRST_EXECUTION channels=524", () -> {
+            assertThat(strategy.hashPosition(0, 0)).isEqualTo(strategy.hashRow(0, page(524, 1)));
             return null;
         });
+    }
 
-        assertThatThrownBy(() -> atStage("GENERATE_DEFINE channels=524", () -> compiler.compilePagesHashStrategyFactory(bigintTypes(524), channelIndexes(524))))
-                .isInstanceOf(AssertionError.class)
-                .hasMessage("stage=GENERATE_DEFINE channels=524")
-                .rootCause()
-                .isInstanceOf(MethodTooLargeException.class)
-                .hasMessageContaining("positionIdenticalToPosition");
+    @Test
+    void testConstructorSizeLimitIsReportedAsCompilerLimit()
+    {
+        JoinCompiler compiler = new JoinCompiler(new TypeOperators());
+
+        assertThatThrownBy(() -> compiler.compilePagesHashStrategyFactory(bigintTypes(2_056), channelIndexes(2_056)))
+                .isInstanceOf(TrinoException.class)
+                .satisfies(failure -> assertThat(((TrinoException) failure).getErrorCode())
+                        .isEqualTo(QUERY_EXCEEDED_COMPILER_LIMIT.toErrorCode()));
     }
 
     @Test

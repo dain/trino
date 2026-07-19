@@ -14,25 +14,23 @@
 package io.trino.sql.gen;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.CompilationException;
 import io.airlift.bytecode.DynamicClassLoader;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.OpCode;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.expression.BytecodeExpressions;
-import io.airlift.bytecode.instruction.LabelNode;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassCompiler;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.CompilationException;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.airlift.slice.SizeOf;
 import io.trino.Session;
 import io.trino.annotation.UsedByGeneratedCode;
@@ -58,11 +56,12 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import org.objectweb.asm.MethodTooLargeException;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
 import java.util.List;
@@ -73,23 +72,19 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantClass;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantLong;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.getStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
-import static io.airlift.bytecode.expression.BytecodeExpressions.setStatic;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
+import static io.airlift.classfile.BytecodeExpressions.constantClass;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.BytecodeExpressions.getStatic;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.BytecodeExpressions.setStatic;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.join.JoinUtils.getSingleBigintJoinChannel;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
@@ -99,14 +94,16 @@ import static io.trino.spi.function.InvocationConvention.InvocationArgumentConve
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.isClassDumpEnabled;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Objects.requireNonNull;
 
 public class JoinCompiler
 {
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+
     private final TypeOperators typeOperators;
     private final boolean enableSingleChannelBigintLookupSource;
 
@@ -197,8 +194,6 @@ public class JoinCompiler
 
     private LookupSourceSupplierFactory internalCompileLookupSourceFactory(List<Type> types, List<Integer> outputChannels, List<Integer> joinChannels, OptionalInt sortChannel)
     {
-        // the same strategy is reachable through compilePagesHashStrategyFactory, so it is
-        // taken from the cache rather than compiled again into a second identical class
         Class<? extends PagesHashStrategy> pagesHashStrategyClass = hashStrategies.getUnchecked(new CacheKey(types, outputChannels, joinChannels, sortChannel));
 
         OptionalInt singleBigintJoinChannel = OptionalInt.empty();
@@ -221,35 +216,31 @@ public class JoinCompiler
     private static FieldDefinition generateInstanceSize(ClassDefinition definition)
     {
         // Store instance size in static field
-        FieldDefinition instanceSize = definition.declareField(a(PRIVATE, STATIC, FINAL), "INSTANCE_SIZE", long.class);
-        definition.getClassInitializer()
-                .getBody()
-                .append(setStatic(instanceSize, invokeStatic(SizeOf.class, "instanceSize", int.class, constantClass(definition.getType())).cast(long.class)));
+        FieldDefinition instanceSize = definition.field("INSTANCE_SIZE", long.class).access(PRIVATE, STATIC, FINAL).build();
+        definition.classInitializer()
+                .body()
+                .append(setStatic(instanceSize, invokeStatic(SizeOf.class, "instanceSize", int.class, constantClass(definition.type())).cast(long.class)));
         return instanceSize;
     }
 
     private Class<? extends PagesHashStrategy> internalCompileHashStrategy(List<Type> types, List<Integer> outputChannels, List<Integer> joinChannels, OptionalInt sortChannel)
     {
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("PagesHashStrategy"),
-                type(Object.class),
-                type(PagesHashStrategy.class));
+        ClassDefinition classDefinition = ClassDefinition.define(ClassDesc.of(JoinCompiler.class.getPackageName() + ".GeneratedPagesHashStrategy"))
+                .access(PUBLIC, FINAL)
+                .addInterface(PagesHashStrategy.class);
 
         FieldDefinition instanceSizeField = generateInstanceSize(classDefinition);
-        FieldDefinition sizeField = classDefinition.declareField(a(PRIVATE, FINAL), "size", type(long.class));
+        FieldDefinition sizeField = classDefinition.field("size", long.class).access(PRIVATE, FINAL).build();
         List<FieldDefinition> channelFields = new ArrayList<>();
         for (int i = 0; i < types.size(); i++) {
-            FieldDefinition channelField = classDefinition.declareField(a(PRIVATE, FINAL), "channel_" + i, type(List.class, Block.class));
+            FieldDefinition channelField = classDefinition.field("channel_" + i, List.class).access(PRIVATE, FINAL).build();
             channelFields.add(channelField);
         }
         List<Type> joinChannelTypes = new ArrayList<>();
         List<FieldDefinition> joinChannelFields = new ArrayList<>();
         for (int i = 0; i < joinChannels.size(); i++) {
             joinChannelTypes.add(types.get(joinChannels.get(i)));
-            FieldDefinition channelField = classDefinition.declareField(a(PRIVATE, FINAL), "joinChannel_" + i, type(List.class, Block.class));
+            FieldDefinition channelField = classDefinition.field("joinChannel_" + i, List.class).access(PRIVATE, FINAL).build();
             joinChannelFields.add(channelField);
         }
 
@@ -257,19 +248,30 @@ public class JoinCompiler
         generateGetChannelCountMethod(classDefinition, outputChannels.size());
         generateGetSizeInBytesMethod(classDefinition, sizeField);
         generateAppendToMethod(classDefinition, outputChannels, channelFields);
-        generateHashPositionMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
-        generateHashRowMethod(classDefinition, callSiteBinder, joinChannelTypes);
-        generateRowIdenticalToRowMethod(classDefinition, callSiteBinder, joinChannelTypes);
-        generatePositionEqualsRowMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
-        generatePositionIdenticalRowMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
-        generatePositionIdenticalToRowWithPageMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
-        generatePositionEqualsPositionMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
-        generatePositionIdenticalToPositionMethod(classDefinition, callSiteBinder, joinChannelTypes, joinChannelFields);
+        generateHashPositionMethod(classDefinition, joinChannelTypes, joinChannelFields);
+        generateHashRowMethod(classDefinition, joinChannelTypes);
+        generateRowIdenticalToRowMethod(classDefinition, joinChannelTypes);
+        generatePositionEqualsRowMethod(classDefinition, joinChannelTypes, joinChannelFields);
+        generatePositionIdenticalRowMethod(classDefinition, joinChannelTypes, joinChannelFields);
+        generatePositionIdenticalToRowWithPageMethod(classDefinition, joinChannelTypes, joinChannelFields);
+        generatePositionEqualsPositionMethod(classDefinition, joinChannelTypes, joinChannelFields);
+        generatePositionIdenticalToPositionMethod(classDefinition, joinChannelTypes, joinChannelFields);
         generateIsPositionNull(classDefinition, joinChannelFields);
-        generateCompareSortChannelPositionsMethod(classDefinition, callSiteBinder, types, channelFields, sortChannel);
+        generateCompareSortChannelPositionsMethod(classDefinition, types, channelFields, sortChannel);
         generateIsSortChannelPositionNull(classDefinition, channelFields, sortChannel);
 
-        return defineHiddenClass(classDefinition, PagesHashStrategy.class, callSiteBinder.getClassData());
+        try {
+            return HIDDEN_CLASS_DEFINER.defineUnit(
+                            ClassCompiler.forTarget(HIDDEN_CLASS_DEFINER.compilationTarget()).compileUnit(classDefinition.build()))
+                    .primaryClass(PagesHashStrategy.class);
+        }
+        catch (RuntimeException e) {
+            Throwable rootCause = Throwables.getRootCause(e);
+            if (rootCause instanceof IllegalArgumentException && rootCause.getMessage() != null && rootCause.getMessage().startsWith("Code length ")) {
+                throw new TrinoException(QUERY_EXCEEDED_COMPILER_LIMIT, "Query exceeded maximum method size.", e);
+            }
+            throw e;
+        }
     }
 
     private static void generateConstructor(
@@ -280,37 +282,26 @@ public class JoinCompiler
             List<FieldDefinition> channelFields,
             List<FieldDefinition> joinChannelFields)
     {
-        Parameter channels = arg("channels", type(List.class, type(List.class, Block.class)));
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), channels);
+        Parameter channels = arg("channels", List.class);
+        MethodDefinition constructorDefinition = classDefinition.constructor(channels).access(PUBLIC);
+        CodeBlock.Builder constructor = constructorDefinition.body();
+        Variable thisVariable = constructorDefinition.thisVariable();
 
-        Variable thisVariable = constructorDefinition.getThis();
+        constructor.invokeSuperConstructor();
+        constructor.append(thisVariable.setField(
+                sizeField,
+                invokeStatic(JoinCompiler.class, "computeRetainedSize", long.class, channels).add(getStatic(instanceSizeField))));
 
-        BytecodeBlock constructor = constructorDefinition
-                .getBody()
-                .comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
-        constructor
-                .append(thisVariable)
-                .getVariable(channels)
-                .invokeStatic(JoinCompiler.class, "computeRetainedSize", long.class, List.class)
-                .append(getStatic(instanceSizeField))
-                .longAdd()
-                .putField(sizeField);
-
-        constructor.comment("Set channel fields");
         for (int index = 0; index < channelFields.size(); index++) {
             BytecodeExpression channel = channels.invoke("get", Object.class, constantInt(index))
-                    .cast(type(ObjectArrayList.class, Block.class));
+                    .cast(ObjectArrayList.class);
 
             constructor.append(thisVariable.setField(channelFields.get(index), channel));
         }
 
-        constructor.comment("Set join channel fields");
         for (int index = 0; index < joinChannelFields.size(); index++) {
             BytecodeExpression joinChannel = channels.invoke("get", Object.class, constantInt(joinChannels.get(index)))
-                    .cast(type(List.class, Block.class));
+                    .cast(List.class);
 
             constructor.append(thisVariable.setField(joinChannelFields.get(index), joinChannel));
         }
@@ -319,23 +310,16 @@ public class JoinCompiler
 
     private static void generateGetChannelCountMethod(ClassDefinition classDefinition, int outputChannelCount)
     {
-        classDefinition.declareMethod(
-                        a(PUBLIC),
-                        "getChannelCount",
-                        type(int.class))
-                .getBody()
-                .push(outputChannelCount)
-                .retInt();
+        classDefinition.method("getChannelCount", int.class)
+                .access(PUBLIC)
+                .body()
+                .ret(constantInt(outputChannelCount));
     }
 
     private static void generateGetSizeInBytesMethod(ClassDefinition classDefinition, FieldDefinition sizeField)
     {
-        MethodDefinition getSizeInBytesMethod = classDefinition.declareMethod(a(PUBLIC), "getSizeInBytes", type(long.class));
-
-        Variable thisVariable = getSizeInBytesMethod.getThis();
-        getSizeInBytesMethod.getBody()
-                .append(thisVariable.getField(sizeField))
-                .retLong();
+        MethodDefinition method = classDefinition.method("getSizeInBytes", long.class).access(PUBLIC);
+        method.body().ret(method.thisVariable().getField(sizeField));
     }
 
     private static void generateAppendToMethod(ClassDefinition classDefinition, List<Integer> outputChannels, List<FieldDefinition> channelFields)
@@ -344,30 +328,25 @@ public class JoinCompiler
         Parameter blockPosition = arg("blockPosition", int.class);
         Parameter pageBuilder = arg("pageBuilder", PageBuilder.class);
         Parameter outputChannelOffset = arg("outputChannelOffset", int.class);
-        MethodDefinition appendToMethod = classDefinition.declareMethod(a(PUBLIC), "appendTo", type(void.class), blockIndex, blockPosition, pageBuilder, outputChannelOffset);
-
-        Variable thisVariable = appendToMethod.getThis();
-        BytecodeBlock appendToBody = appendToMethod.getBody();
+        MethodDefinition appendToMethod = classDefinition.method("appendTo", void.class, blockIndex, blockPosition, pageBuilder, outputChannelOffset).access(PUBLIC);
+        Variable thisVariable = appendToMethod.thisVariable();
+        CodeBlock.Builder appendToBody = appendToMethod.body();
 
         int pageBuilderOutputChannel = 0;
-        Variable block = appendToMethod.getScope().declareVariable(Block.class, "block");
         for (int outputChannel : outputChannels) {
-            appendToBody.append(block.set(
-                    thisVariable.getField(channelFields.get(outputChannel))
-                            .invoke("get", Object.class, blockIndex)
-                            .cast(Block.class)));
+            CodeBlock.Builder append = blockBuilder();
+            Variable block = append.declare("block", thisVariable.getField(channelFields.get(outputChannel))
+                    .invoke("get", Object.class, blockIndex)
+                    .cast(Block.class));
 
             BytecodeExpression blockBuilderExpression = pageBuilder
-                    .invoke("getBlockBuilder", BlockBuilder.class, add(outputChannelOffset, constantInt(pageBuilderOutputChannel)));
-            if (isClassDumpEnabled()) {
-                appendToBody.comment("pageBuilder.getBlockBuilder(outputChannelOffset + %s).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(blockPosition));", pageBuilderOutputChannel);
-            }
-            appendToBody
-                    .append(blockBuilderExpression.invoke(
-                            "append",
-                            void.class,
-                            block.invoke("getUnderlyingValueBlock", ValueBlock.class),
-                            block.invoke("getUnderlyingValuePosition", int.class, blockPosition)));
+                    .invoke("getBlockBuilder", BlockBuilder.class, outputChannelOffset.add(constantInt(pageBuilderOutputChannel)));
+            append.append(blockBuilderExpression.invoke(
+                    "append",
+                    void.class,
+                    block.invoke("getUnderlyingValueBlock", ValueBlock.class),
+                    block.invoke("getUnderlyingValuePosition", int.class, blockPosition)));
+            appendToBody.append(append.build());
             pageBuilderOutputChannel++;
         }
         appendToBody.ret();
@@ -377,163 +356,105 @@ public class JoinCompiler
     {
         Parameter blockIndex = arg("blockIndex", int.class);
         Parameter blockPosition = arg("blockPosition", int.class);
-        MethodDefinition isPositionNullMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "isPositionNull",
-                type(boolean.class),
-                blockIndex,
-                blockPosition);
+        MethodDefinition isPositionNullMethod = classDefinition.method("isPositionNull", boolean.class, blockIndex, blockPosition).access(PUBLIC);
 
         for (FieldDefinition joinChannelField : joinChannelFields) {
             BytecodeExpression block = isPositionNullMethod
-                    .getThis()
+                    .thisVariable()
                     .getField(joinChannelField)
                     .invoke("get", Object.class, blockIndex)
                     .cast(Block.class);
 
-            IfStatement ifStatement = new IfStatement();
-            ifStatement.condition(block.invoke(
-                    "isNull",
-                    boolean.class,
-                    blockPosition));
-            ifStatement.ifTrue(constantTrue().ret());
-            isPositionNullMethod.getBody().append(ifStatement);
+            isPositionNullMethod.body().append(block(IfStatement.builder()
+                    .condition(block.invoke("isNull", boolean.class, blockPosition))
+                    .then(block(constantBoolean(true).ret()))
+                    .build()));
         }
 
-        isPositionNullMethod
-                .getBody()
-                .append(constantFalse().ret());
+        isPositionNullMethod.body().ret(constantFalse());
     }
 
-    private void generateHashPositionMethod(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, List<Type> joinChannelTypes, List<FieldDefinition> joinChannelFields)
+    private void generateHashPositionMethod(ClassDefinition classDefinition, List<Type> joinChannelTypes, List<FieldDefinition> joinChannelFields)
     {
         Parameter blockIndex = arg("blockIndex", int.class);
         Parameter blockPosition = arg("blockPosition", int.class);
-        MethodDefinition hashPositionMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "hashPosition",
-                type(long.class),
-                blockIndex,
-                blockPosition);
-
-        Variable resultVariable = hashPositionMethod.getScope().declareVariable(long.class, "result");
-        hashPositionMethod.getBody().push(0L).putVariable(resultVariable);
+        MethodDefinition method = classDefinition.method("hashPosition", long.class, blockIndex, blockPosition).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable result = body.declare("result", constantLong(0));
 
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression block = hashPositionMethod
-                    .getThis()
+            CodeBlock.Builder field = blockBuilder();
+            Variable block = field.declare("block", method
+                    .thisVariable()
                     .getField(joinChannelFields.get(index))
                     .invoke("get", Object.class, blockIndex)
-                    .cast(Block.class);
-
-            hashPositionMethod
-                    .getBody()
-                    .getVariable(resultVariable)
-                    .push(31L)
-                    .append(OpCode.LMUL)
-                    .append(typeHashCode(callSiteBinder, type, block, blockPosition))
-                    .append(OpCode.LADD)
-                    .putVariable(resultVariable);
+                    .cast(Block.class));
+            field.append(result.set(result.multiply(constantLong(31)).add(typeHashCode(field, joinChannelTypes.get(index), block, blockPosition))));
+            body.append(field.build());
         }
-
-        hashPositionMethod
-                .getBody()
-                .getVariable(resultVariable)
-                .retLong();
+        body.ret(result);
     }
 
-    private void generateHashRowMethod(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, List<Type> joinChannelTypes)
+    private void generateHashRowMethod(ClassDefinition classDefinition, List<Type> joinChannelTypes)
     {
         Parameter position = arg("position", int.class);
         Parameter page = arg("blocks", Page.class);
-        MethodDefinition hashRowMethod = classDefinition.declareMethod(a(PUBLIC), "hashRow", type(long.class), position, page);
-
-        Variable resultVariable = hashRowMethod.getScope().declareVariable(long.class, "result");
-        hashRowMethod.getBody().push(0L).putVariable(resultVariable);
+        MethodDefinition method = classDefinition.method("hashRow", long.class, position, page).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable result = body.declare("result", constantLong(0));
 
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression block = page.invoke("getBlock", Block.class, constantInt(index));
-
-            hashRowMethod
-                    .getBody()
-                    .getVariable(resultVariable)
-                    .push(31L)
-                    .append(OpCode.LMUL)
-                    .append(typeHashCode(callSiteBinder, type, block, position))
-                    .append(OpCode.LADD)
-                    .putVariable(resultVariable);
+            CodeBlock.Builder field = blockBuilder();
+            Variable block = field.declare("block", page.invoke("getBlock", Block.class, constantInt(index)));
+            field.append(result.set(result.multiply(constantLong(31)).add(typeHashCode(field, joinChannelTypes.get(index), block, position))));
+            body.append(field.build());
         }
-
-        hashRowMethod
-                .getBody()
-                .getVariable(resultVariable)
-                .retLong();
+        body.ret(result);
     }
 
-    private BytecodeNode typeHashCode(CallSiteBinder callSiteBinder, Type type, BytecodeExpression blockRef, BytecodeExpression blockPosition)
+    private BytecodeExpression typeHashCode(CodeBlock.Builder body, Type type, BytecodeExpression block, BytecodeExpression position)
     {
         MethodHandle hashCodeOperator = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
-        return new IfStatement()
-                .condition(blockRef.invoke("isNull", boolean.class, blockPosition))
-                .ifTrue(constantLong(0L))
-                .ifFalse(invoke(callSiteBinder.bind(hashCodeOperator), "hash", blockRef, blockPosition));
+        Variable hash = body.declare(long.class, "hash");
+        body.append(IfStatement.builder()
+                .condition(block.invoke("isNull", boolean.class, position))
+                .then(block(hash.set(constantLong(0))))
+                .otherwise(block(hash.set(boundMethodHandle(hashCodeOperator).invoke(block, position))))
+                .build());
+        return hash;
     }
 
     private void generateRowIdenticalToRowMethod(
             ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
             List<Type> joinChannelTypes)
     {
         Parameter leftPosition = arg("leftPosition", int.class);
         Parameter leftPage = arg("leftPage", Page.class);
         Parameter rightPosition = arg("rightPosition", int.class);
         Parameter rightPage = arg("rightPage", Page.class);
-        MethodDefinition rowIdenticalToRowMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "rowIdenticalToRow",
-                type(boolean.class),
-                leftPosition,
-                leftPage,
-                rightPosition,
-                rightPage);
+        MethodDefinition method = classDefinition.method("rowIdenticalToRow", boolean.class, leftPosition, leftPage, rightPosition, rightPage).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
 
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression leftBlock = leftPage.invoke("getBlock", Block.class, constantInt(index));
-
-            BytecodeExpression rightBlock = rightPage.invoke("getBlock", Block.class, constantInt(index));
-
-            LabelNode checkNextField = new LabelNode("checkNextField");
-            rowIdenticalToRowMethod
-                    .getBody()
-                    .append(typeIdentical(
-                            rowIdenticalToRowMethod.getScope(),
-                            callSiteBinder,
-                            type,
-                            leftBlock,
-                            leftPosition,
-                            rightBlock,
-                            rightPosition))
-                    .ifTrueGoto(checkNextField)
-                    .push(false)
-                    .retBoolean()
-                    .visitLabel(checkNextField);
+            CodeBlock.Builder field = blockBuilder();
+            BytecodeExpression identical = typeIdentical(
+                    field,
+                    joinChannelTypes.get(index),
+                    leftPage.invoke("getBlock", Block.class, constantInt(index)),
+                    leftPosition,
+                    rightPage.invoke("getBlock", Block.class, constantInt(index)),
+                    rightPosition);
+            field.append(IfStatement.builder()
+                    .condition(identical.not())
+                    .then(block(constantFalse().ret()))
+                    .build());
+            body.append(field.build());
         }
-
-        rowIdenticalToRowMethod
-                .getBody()
-                .push(true)
-                .retInt();
+        body.ret(constantBoolean(true));
     }
 
     private void generatePositionEqualsRowMethod(
             ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
             List<Type> joinChannelTypes,
             List<FieldDefinition> joinChannelFields)
     {
@@ -541,47 +462,27 @@ public class JoinCompiler
         Parameter leftBlockPosition = arg("leftBlockPosition", int.class);
         Parameter rightPosition = arg("rightPosition", int.class);
         Parameter rightPage = arg("rightPage", Page.class);
-        MethodDefinition positionEqualsRowMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "positionEqualsRowIgnoreNulls",
-                type(boolean.class),
-                leftBlockIndex,
-                leftBlockPosition,
-                rightPosition,
-                rightPage);
-
-        Variable thisVariable = positionEqualsRowMethod.getThis();
+        MethodDefinition method = classDefinition.method("positionEqualsRowIgnoreNulls", boolean.class, leftBlockIndex, leftBlockPosition, rightPosition, rightPage).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
 
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression leftBlock = thisVariable
+            CodeBlock.Builder field = blockBuilder();
+            Variable leftBlock = field.declare("leftBlock", method.thisVariable()
                     .getField(joinChannelFields.get(index))
                     .invoke("get", Object.class, leftBlockIndex)
-                    .cast(Block.class);
-
-            BytecodeExpression rightBlock = rightPage.invoke("getBlock", Block.class, constantInt(index));
-            BytecodeNode equalityCondition = typeEqualsBothNotNull(callSiteBinder, type, leftBlock, leftBlockPosition, rightBlock, rightPosition);
-
-            LabelNode checkNextField = new LabelNode("checkNextField");
-            positionEqualsRowMethod
-                    .getBody()
-                    .append(equalityCondition)
-                    .ifTrueGoto(checkNextField)
-                    .push(false)
-                    .retBoolean()
-                    .visitLabel(checkNextField);
+                    .cast(Block.class));
+            Variable rightBlock = field.declare("rightBlock", rightPage.invoke("getBlock", Block.class, constantInt(index)));
+            field.append(IfStatement.builder()
+                    .condition(typeEqualsBothNotNull(joinChannelTypes.get(index), leftBlock, leftBlockPosition, rightBlock, rightPosition).not())
+                    .then(block(constantFalse().ret()))
+                    .build());
+            body.append(field.build());
         }
-
-        positionEqualsRowMethod
-                .getBody()
-                .push(true)
-                .retInt();
+        body.ret(constantBoolean(true));
     }
 
     private void generatePositionIdenticalRowMethod(
             ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
             List<Type> joinChannelTypes,
             List<FieldDefinition> joinChannelFields)
     {
@@ -589,46 +490,29 @@ public class JoinCompiler
         Parameter leftBlockPosition = arg("leftBlockPosition", int.class);
         Parameter rightPosition = arg("rightPosition", int.class);
         Parameter rightPage = arg("rightPage", Page.class);
-        MethodDefinition positionIdenticalToRowPosition = classDefinition.declareMethod(
-                a(PUBLIC),
-                "positionIdenticalToRow",
-                type(boolean.class),
-                leftBlockIndex,
-                leftBlockPosition,
-                rightPosition,
-                rightPage);
-
-        Variable thisVariable = positionIdenticalToRowPosition.getThis();
+        MethodDefinition method = classDefinition.method("positionIdenticalToRow", boolean.class, leftBlockIndex, leftBlockPosition, rightPosition, rightPage).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
 
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression leftBlock = thisVariable
-                    .getField(joinChannelFields.get(index))
-                    .invoke("get", Object.class, leftBlockIndex)
-                    .cast(Block.class);
-
-            BytecodeExpression rightBlock = rightPage.invoke("getBlock", Block.class, constantInt(index));
-
-            LabelNode checkNextField = new LabelNode("checkNextField");
-            positionIdenticalToRowPosition
-                    .getBody()
-                    .append(typeIdentical(positionIdenticalToRowPosition.getScope(), callSiteBinder, type, leftBlock, leftBlockPosition, rightBlock, rightPosition))
-                    .ifTrueGoto(checkNextField)
-                    .push(false)
-                    .retBoolean()
-                    .visitLabel(checkNextField);
+            CodeBlock.Builder field = blockBuilder();
+            BytecodeExpression identical = typeIdentical(
+                    field,
+                    joinChannelTypes.get(index),
+                    method.thisVariable().getField(joinChannelFields.get(index)).invoke("get", Object.class, leftBlockIndex).cast(Block.class),
+                    leftBlockPosition,
+                    rightPage.invoke("getBlock", Block.class, constantInt(index)),
+                    rightPosition);
+            field.append(IfStatement.builder()
+                    .condition(identical.not())
+                    .then(block(constantFalse().ret()))
+                    .build());
+            body.append(field.build());
         }
-
-        positionIdenticalToRowPosition
-                .getBody()
-                .push(true)
-                .retInt();
+        body.ret(constantBoolean(true));
     }
 
     private void generatePositionIdenticalToRowWithPageMethod(
             ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
             List<Type> joinChannelTypes,
             List<FieldDefinition> joinChannelFields)
     {
@@ -638,63 +522,50 @@ public class JoinCompiler
         Parameter page = arg("page", Page.class);
         Parameter rightChannels = arg("rightChannels", int[].class);
 
-        MethodDefinition positionIdenticalToRowMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "positionIdenticalToRow",
-                type(boolean.class),
-                leftBlockIndex,
-                leftBlockPosition,
-                rightPosition,
-                page,
-                rightChannels);
-
-        Variable thisVariable = positionIdenticalToRowMethod.getThis();
-        Scope scope = positionIdenticalToRowMethod.getScope();
-        BytecodeBlock body = positionIdenticalToRowMethod.getBody();
-        scope.declareVariable("wasNull", body, constantFalse());
+        MethodDefinition method = classDefinition.method("positionIdenticalToRow", boolean.class, leftBlockIndex, leftBlockPosition, rightPosition, page, rightChannels).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            BytecodeExpression leftBlock = thisVariable
-                    .getField(joinChannelFields.get(index))
-                    .invoke("get", Object.class, leftBlockIndex)
-                    .cast(Block.class);
-            BytecodeExpression rightBlock = page.invoke("getBlock", Block.class, rightChannels.getElement(index));
-            Type type = joinChannelTypes.get(index);
-
-            body.append(new IfStatement()
-                    .condition(typeIdentical(scope, callSiteBinder, type, leftBlock, leftBlockPosition, rightBlock, rightPosition))
-                    .ifFalse(constantFalse().ret()));
+            CodeBlock.Builder field = blockBuilder();
+            BytecodeExpression identical = typeIdentical(
+                    field,
+                    joinChannelTypes.get(index),
+                    method.thisVariable().getField(joinChannelFields.get(index)).invoke("get", Object.class, leftBlockIndex).cast(Block.class),
+                    leftBlockPosition,
+                    page.invoke("getBlock", Block.class, rightChannels.getElement(index)),
+                    rightPosition);
+            field.append(IfStatement.builder()
+                    .condition(identical.not())
+                    .then(block(constantFalse().ret()))
+                    .build());
+            body.append(field.build());
         }
-        body.append(constantTrue().ret());
+        body.ret(constantBoolean(true));
     }
 
-    private BytecodeNode typeIdentical(
-            Scope scope,
-            CallSiteBinder callSiteBinder,
+    private BytecodeExpression typeIdentical(
+            CodeBlock.Builder body,
             Type type,
             BytecodeExpression leftBlock,
             BytecodeExpression leftBlockPosition,
             BytecodeExpression rightBlock,
             BytecodeExpression rightBlockPosition)
     {
-        Variable leftBlockVariable = scope.createTempVariable(Block.class);
-        Variable rightBlockVariable = scope.createTempVariable(Block.class);
-        Variable leftNull = scope.createTempVariable(boolean.class);
-        Variable rightNull = scope.createTempVariable(boolean.class);
-        return new BytecodeBlock()
-                .append(leftBlockVariable.set(leftBlock))
-                .append(rightBlockVariable.set(rightBlock))
-                .append(leftNull.set(leftBlockVariable.invoke("isNull", boolean.class, leftBlockPosition)))
-                .append(rightNull.set(rightBlockVariable.invoke("isNull", boolean.class, rightBlockPosition)))
-                .append(new IfStatement()
-                        .condition(BytecodeExpressions.or(leftNull, rightNull))
-                        .ifTrue(BytecodeExpressions.and(leftNull, rightNull))
-                        .ifFalse(typeIdenticalIgnoreNulls(callSiteBinder, type, leftBlockVariable, leftBlockPosition, rightBlockVariable, rightBlockPosition)));
+        Variable leftBlockVariable = body.declare("leftBlock", leftBlock);
+        Variable rightBlockVariable = body.declare("rightBlock", rightBlock);
+        Variable leftNull = body.declare("leftNull", leftBlockVariable.invoke("isNull", boolean.class, leftBlockPosition));
+        Variable rightNull = body.declare("rightNull", rightBlockVariable.invoke("isNull", boolean.class, rightBlockPosition));
+        Variable identical = body.declare(boolean.class, "identical");
+        body.append(IfStatement.builder()
+                .condition(leftNull.or(rightNull))
+                .then(block(identical.set(leftNull.and(rightNull))))
+                .otherwise(block(identical.set(typeIdenticalIgnoreNulls(type, leftBlockVariable, leftBlockPosition, rightBlockVariable, rightBlockPosition))))
+                .build());
+        return identical;
     }
 
     // Both inputs are non-null here; the isNull guard in typeIdentical handles the null cases, so the
     // identical operator can skip its internal isNull checks.
     private BytecodeExpression typeIdenticalIgnoreNulls(
-            CallSiteBinder callSiteBinder,
             Type type,
             BytecodeExpression leftBlock,
             BytecodeExpression leftBlockPosition,
@@ -702,12 +573,11 @@ public class JoinCompiler
             BytecodeExpression rightBlockPosition)
     {
         MethodHandle identicalOperator = typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL));
-        return invoke(callSiteBinder.bind(identicalOperator), "identical", leftBlock, leftBlockPosition, rightBlock, rightBlockPosition);
+        return boundMethodHandle(identicalOperator).invoke(leftBlock, leftBlockPosition, rightBlock, rightBlockPosition);
     }
 
     private void generatePositionEqualsPositionMethod(
             ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
             List<Type> joinChannelTypes,
             List<FieldDefinition> joinChannelFields)
     {
@@ -715,50 +585,29 @@ public class JoinCompiler
         Parameter leftBlockPosition = arg("leftBlockPosition", int.class);
         Parameter rightBlockIndex = arg("rightBlockIndex", int.class);
         Parameter rightBlockPosition = arg("rightBlockPosition", int.class);
-        MethodDefinition positionEqualsPositionMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "positionEqualsPositionIgnoreNulls",
-                type(boolean.class),
-                leftBlockIndex,
-                leftBlockPosition,
-                rightBlockIndex,
-                rightBlockPosition);
-
-        Variable thisVariable = positionEqualsPositionMethod.getThis();
+        MethodDefinition method = classDefinition.method("positionEqualsPositionIgnoreNulls", boolean.class, leftBlockIndex, leftBlockPosition, rightBlockIndex, rightBlockPosition).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression leftBlock = thisVariable
+            CodeBlock.Builder field = blockBuilder();
+            Variable leftBlock = field.declare("leftBlock", method.thisVariable()
                     .getField(joinChannelFields.get(index))
                     .invoke("get", Object.class, leftBlockIndex)
-                    .cast(Block.class);
-
-            BytecodeExpression rightBlock = thisVariable
+                    .cast(Block.class));
+            Variable rightBlock = field.declare("rightBlock", method.thisVariable()
                     .getField(joinChannelFields.get(index))
                     .invoke("get", Object.class, rightBlockIndex)
-                    .cast(Block.class);
-
-            BytecodeNode equalityCondition = typeEqualsBothNotNull(callSiteBinder, type, leftBlock, leftBlockPosition, rightBlock, rightBlockPosition);
-
-            LabelNode checkNextField = new LabelNode("checkNextField");
-            positionEqualsPositionMethod
-                    .getBody()
-                    .append(equalityCondition)
-                    .ifTrueGoto(checkNextField)
-                    .push(false)
-                    .retBoolean()
-                    .visitLabel(checkNextField);
+                    .cast(Block.class));
+            field.append(IfStatement.builder()
+                    .condition(typeEqualsBothNotNull(joinChannelTypes.get(index), leftBlock, leftBlockPosition, rightBlock, rightBlockPosition).not())
+                    .then(block(constantFalse().ret()))
+                    .build());
+            body.append(field.build());
         }
-
-        positionEqualsPositionMethod
-                .getBody()
-                .push(true)
-                .retInt();
+        body.ret(constantBoolean(true));
     }
 
     private void generatePositionIdenticalToPositionMethod(
             ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
             List<Type> joinChannelTypes,
             List<FieldDefinition> joinChannelFields)
     {
@@ -766,48 +615,28 @@ public class JoinCompiler
         Parameter leftBlockPosition = arg("leftBlockPosition", int.class);
         Parameter rightBlockIndex = arg("rightBlockIndex", int.class);
         Parameter rightBlockPosition = arg("rightBlockPosition", int.class);
-        MethodDefinition positionIdenticalToPositionMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "positionIdenticalToPosition",
-                type(boolean.class),
-                leftBlockIndex,
-                leftBlockPosition,
-                rightBlockIndex,
-                rightBlockPosition);
-
-        Variable thisVariable = positionIdenticalToPositionMethod.getThis();
+        MethodDefinition method = classDefinition.method("positionIdenticalToPosition", boolean.class, leftBlockIndex, leftBlockPosition, rightBlockIndex, rightBlockPosition).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
         for (int index = 0; index < joinChannelTypes.size(); index++) {
-            Type type = joinChannelTypes.get(index);
-
-            BytecodeExpression leftBlock = thisVariable
-                    .getField(joinChannelFields.get(index))
-                    .invoke("get", Object.class, leftBlockIndex)
-                    .cast(Block.class);
-
-            BytecodeExpression rightBlock = thisVariable
-                    .getField(joinChannelFields.get(index))
-                    .invoke("get", Object.class, rightBlockIndex)
-                    .cast(Block.class);
-
-            LabelNode checkNextField = new LabelNode("checkNextField");
-            positionIdenticalToPositionMethod
-                    .getBody()
-                    .append(typeIdentical(positionIdenticalToPositionMethod.getScope(), callSiteBinder, type, leftBlock, leftBlockPosition, rightBlock, rightBlockPosition))
-                    .ifTrueGoto(checkNextField)
-                    .push(false)
-                    .retBoolean()
-                    .visitLabel(checkNextField);
+            CodeBlock.Builder field = blockBuilder();
+            BytecodeExpression identical = typeIdentical(
+                    field,
+                    joinChannelTypes.get(index),
+                    method.thisVariable().getField(joinChannelFields.get(index)).invoke("get", Object.class, leftBlockIndex).cast(Block.class),
+                    leftBlockPosition,
+                    method.thisVariable().getField(joinChannelFields.get(index)).invoke("get", Object.class, rightBlockIndex).cast(Block.class),
+                    rightBlockPosition);
+            field.append(IfStatement.builder()
+                    .condition(identical.not())
+                    .then(block(constantFalse().ret()))
+                    .build());
+            body.append(field.build());
         }
-
-        positionIdenticalToPositionMethod
-                .getBody()
-                .push(true)
-                .retInt();
+        body.ret(constantBoolean(true));
     }
 
     private void generateCompareSortChannelPositionsMethod(
             ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
             List<Type> types,
             List<FieldDefinition> channelFields,
             OptionalInt sortChannel)
@@ -816,23 +645,14 @@ public class JoinCompiler
         Parameter leftBlockPosition = arg("leftBlockPosition", int.class);
         Parameter rightBlockIndex = arg("rightBlockIndex", int.class);
         Parameter rightBlockPosition = arg("rightBlockPosition", int.class);
-        MethodDefinition compareMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "compareSortChannelPositions",
-                type(int.class),
-                leftBlockIndex,
-                leftBlockPosition,
-                rightBlockIndex,
-                rightBlockPosition);
+        MethodDefinition compareMethod = classDefinition.method("compareSortChannelPositions", int.class, leftBlockIndex, leftBlockPosition, rightBlockIndex, rightBlockPosition).access(PUBLIC);
 
         if (sortChannel.isEmpty()) {
-            compareMethod.getBody()
-                    .append(newInstance(UnsupportedOperationException.class))
-                    .throwObject();
+            compareMethod.body().throwObject(newInstance(UnsupportedOperationException.class));
             return;
         }
 
-        Variable thisVariable = compareMethod.getThis();
+        Variable thisVariable = compareMethod.thisVariable();
 
         int index = sortChannel.orElseThrow();
 
@@ -848,13 +668,9 @@ public class JoinCompiler
 
         // choice of placing unordered values first or last does not matter for this code
         MethodHandle comparisonOperator = typeOperators.getComparisonUnorderedLastOperator(types.get(index), simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION));
-        BytecodeNode comparison = invoke(callSiteBinder.bind(comparisonOperator), "comparison", leftBlock, leftBlockPosition, rightBlock, rightBlockPosition)
-                .cast(int.class)
-                .ret();
-
-        compareMethod
-                .getBody()
-                .append(comparison);
+        compareMethod.body().ret(boundMethodHandle(comparisonOperator)
+                .invoke(leftBlock, leftBlockPosition, rightBlock, rightBlockPosition)
+                .cast(int.class));
     }
 
     private static void generateIsSortChannelPositionNull(
@@ -864,21 +680,14 @@ public class JoinCompiler
     {
         Parameter blockIndex = arg("blockIndex", int.class);
         Parameter blockPosition = arg("blockPosition", int.class);
-        MethodDefinition isSortChannelPositionNullMethod = classDefinition.declareMethod(
-                a(PUBLIC),
-                "isSortChannelPositionNull",
-                type(boolean.class),
-                blockIndex,
-                blockPosition);
+        MethodDefinition isSortChannelPositionNullMethod = classDefinition.method("isSortChannelPositionNull", boolean.class, blockIndex, blockPosition).access(PUBLIC);
 
         if (sortChannel.isEmpty()) {
-            isSortChannelPositionNullMethod.getBody()
-                    .append(newInstance(UnsupportedOperationException.class))
-                    .throwObject();
+            isSortChannelPositionNullMethod.body().throwObject(newInstance(UnsupportedOperationException.class));
             return;
         }
 
-        Variable thisVariable = isSortChannelPositionNullMethod.getThis();
+        Variable thisVariable = isSortChannelPositionNullMethod.thisVariable();
 
         int index = sortChannel.orElseThrow();
 
@@ -887,18 +696,13 @@ public class JoinCompiler
                 .invoke("get", Object.class, blockIndex)
                 .cast(Block.class);
 
-        BytecodeNode isNull = block.invoke("isNull", boolean.class, blockPosition).ret();
-
-        isSortChannelPositionNullMethod
-                .getBody()
-                .append(isNull);
+        isSortChannelPositionNullMethod.body().ret(block.invoke("isNull", boolean.class, blockPosition));
     }
 
     // Both inputs are non-null on every equi-join key, so the equal operator skips its internal isNull checks.
     // Callers guarantee this: DefaultPagesHash.indexPages skips null build positions, JoinProbe filters null
     // probe rows, IndexSnapshotBuilder skips null index keys.
-    private BytecodeNode typeEqualsBothNotNull(
-            CallSiteBinder callSiteBinder,
+    private BytecodeExpression typeEqualsBothNotNull(
             Type type,
             BytecodeExpression leftBlock,
             BytecodeExpression leftBlockPosition,
@@ -906,12 +710,12 @@ public class JoinCompiler
             BytecodeExpression rightBlockPosition)
     {
         MethodHandle equalOperator = typeOperators.getEqualOperator(type, simpleConvention(DEFAULT_ON_NULL, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL));
-        return invoke(callSiteBinder.bind(equalOperator), "equal", leftBlock, leftBlockPosition, rightBlock, rightBlockPosition);
+        return boundMethodHandle(equalOperator).invoke(leftBlock, leftBlockPosition, rightBlock, rightBlockPosition);
     }
 
     private static RuntimeException convertCompilationException(RuntimeException e)
     {
-        if (getCausalChain(e).stream().anyMatch(MethodTooLargeException.class::isInstance)) {
+        if (getCausalChain(e).stream().anyMatch(cause -> cause instanceof IllegalArgumentException exception && exception.getMessage() != null && exception.getMessage().startsWith("Code length "))) {
             return new TrinoException(
                     QUERY_EXCEEDED_COMPILER_LIMIT,
                     "Compiler failed. Possible reasons include: the query may have too many columns",

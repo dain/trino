@@ -31,6 +31,12 @@ public final class JoinCompilerScalingExperiment
     public static void main(String[] args)
             throws Throwable
     {
+        if (Arrays.equals(args, new String[] {"--constructor-boundary"})) {
+            run(2_055);
+            verifyConstructorBoundary();
+            return;
+        }
+
         int[] sizes = args.length == 0 ? new int[] {1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048} : Arrays.stream(args).mapToInt(Integer::parseInt).toArray();
         for (int channels : sizes) {
             run(channels);
@@ -68,6 +74,28 @@ public final class JoinCompilerScalingExperiment
                 strategy.getClass().getName(),
                 strategy.getClass().isHidden(),
                 strategy.getClass().getClassLoader().getClass().getName());
+    }
+
+    private static void verifyConstructorBoundary()
+            throws Throwable
+    {
+        try {
+            run(2_056);
+        }
+        catch (AssertionError failure) {
+            Throwable rootCause = failure;
+            while (rootCause.getCause() != null) {
+                rootCause = rootCause.getCause();
+            }
+            if (failure.getMessage().equals("stage=GENERATE_DEFINE channels=2056") &&
+                    rootCause.getMessage().contains("Code length 65541") &&
+                    rootCause.getMessage().contains("<init>")) {
+                System.out.printf("channels=2056 stage=GENERATE_DEFINE expected_failure=%s%n", rootCause.getMessage());
+                return;
+            }
+            throw failure;
+        }
+        throw new AssertionError("channels=2056 unexpectedly succeeded");
     }
 
     private static <T> T atStage(String stage, int channels, CheckedSupplier<T> supplier)
