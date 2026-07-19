@@ -13,7 +13,6 @@
  */
 package io.trino.util;
 
-import io.airlift.bytecode.DynamicClassLoader;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -163,7 +162,7 @@ public class TestEmbedVersion
         assertThat(generatedClass.isHidden()).isFalse();
         assertThat(generatedClass.getName()).startsWith("io.trino.$gen.Trino_" + version.replace('-', '_') + "___");
         assertThat(generatedClass.getInterfaces()).containsExactly(interfaceType);
-        assertThat(generatedClass.getClassLoader()).isInstanceOf(DynamicClassLoader.class);
+        assertThat(generatedClass.getClassLoader()).isNotSameAs(EmbedVersion.class.getClassLoader());
         assertThat(generatedClass.getClassLoader().getParent()).isSameAs(EmbedVersion.class.getClassLoader());
     }
 

@@ -14,31 +14,29 @@
 package io.trino.util;
 
 import com.google.inject.Inject;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.StandardClassDefiner;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.VersionEmbedder;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.BytecodeUtils.toJavaIdentifierString;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.trino.util.CompilerUtils.defineNamedClass;
-import static io.trino.util.CompilerUtils.isClassDumpEnabled;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static java.lang.String.format;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class EmbedVersion
@@ -55,6 +53,7 @@ public class EmbedVersion
 
     // the version classes are named, and a name can only be defined once in the shared
     // generated class loader, so instances with the same version share the classes
+    private static final StandardClassDefiner CLASS_DEFINER = StandardClassDefiner.builder(EmbedVersion.class.getClassLoader()).build();
     private static final ConcurrentMap<String, VersionClasses> CLASSES = new ConcurrentHashMap<>();
 
     private record VersionClasses(Class<?> runnableClass, Class<?> callableClass) {}
@@ -81,38 +80,34 @@ public class EmbedVersion
 
     private static Class<?> createWrapperClass(String baseClassName, Class<?> interfaceType, String methodName, Class<?> returnType)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(baseClassName),
-                type(Object.class),
-                type(interfaceType));
+        ClassDefinition classDefinition = ClassDefinition.define(ClassDesc.of(makeClassName(baseClassName).getJavaClassName()))
+                .access(PUBLIC, FINAL)
+                .addInterface(interfaceType);
 
-        FieldDefinition field = classDefinition.declareField(a(PRIVATE, FINAL), "delegate", interfaceType);
+        FieldDefinition field = classDefinition.field("delegate", interfaceType)
+                .access(PRIVATE, FINAL)
+                .build();
 
-        Parameter parameter = arg("delegate", type(interfaceType));
-        MethodDefinition constructor = classDefinition.declareConstructor(a(PUBLIC), parameter);
-        constructor.getBody()
-                .comment("super();")
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class)
-                .append(constructor.getThis())
-                .append(parameter)
-                .putField(field)
+        Parameter parameter = arg("delegate", interfaceType);
+        MethodDefinition constructor = classDefinition.constructor(parameter).access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(field, parameter))
                 .ret();
 
-        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), methodName, type(returnType));
-        if (isClassDumpEnabled()) {
-            method.getBody().comment("delegate.%s();", methodName);
+        MethodDefinition method = classDefinition.method(methodName, returnType).access(PUBLIC);
+        if (returnType == void.class) {
+            method.body()
+                    .append(method.thisVariable().getField(field).invoke(methodName, void.class))
+                    .ret();
         }
-        method.getBody()
-                .append(method.getThis())
-                .getField(field)
-                .invokeInterface(interfaceType, methodName, returnType)
-                .ret(returnType);
+        else {
+            method.body().ret(method.thisVariable().getField(field).invoke(methodName, returnType));
+        }
 
         // defined as a named class: the version bearing name must stay visible in stack
         // traces, which hidden class frames are not
-        return defineNamedClass(classDefinition, interfaceType);
+        return CLASS_DEFINER.defineClass(classDefinition.build(), interfaceType);
     }
 
     @Override
