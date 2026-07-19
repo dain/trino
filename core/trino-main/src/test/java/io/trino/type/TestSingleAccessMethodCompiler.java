@@ -13,7 +13,7 @@
  */
 package io.trino.type;
 
-import io.airlift.bytecode.DynamicClassLoader;
+import io.airlift.classfile.CompilationException;
 import io.airlift.units.Duration;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -61,11 +61,10 @@ public class TestSingleAccessMethodCompiler
                 lookup().findStatic(TestSingleAccessMethodCompiler.class, "increment", MethodType.methodType(long.class, long.class))));
 
         Class<?> generatedClass = addOne.getClass();
-        assertThat(generatedClass.isHidden()).isFalse();
-        assertThat(generatedClass.getPackageName()).isEqualTo("io.trino.$gen");
-        assertThat(generatedClass.getSimpleName()).startsWith("AddOne_");
-        assertThat(generatedClass.getClassLoader()).isInstanceOf(DynamicClassLoader.class);
-        assertThat(generatedClass.getClassLoader().getParent()).isSameAs(io.trino.util.SingleAccessMethodCompiler.class.getClassLoader());
+        assertThat(generatedClass.isHidden()).isTrue();
+        assertThat(generatedClass.getPackageName()).isEqualTo(io.trino.util.SingleAccessMethodCompiler.class.getPackageName());
+        assertThat(generatedClass.getSimpleName()).startsWith("SingleAccessMethod$AddOne/");
+        assertThat(generatedClass.getClassLoader()).isSameAs(io.trino.util.SingleAccessMethodCompiler.class.getClassLoader());
         assertThat(Modifier.isPublic(generatedClass.getModifiers())).isTrue();
         assertThat(Modifier.isFinal(generatedClass.getModifiers())).isTrue();
         assertThat(generatedClass.isSynthetic()).isTrue();
@@ -106,6 +105,18 @@ public class TestSingleAccessMethodCompiler
                 lookup().findStatic(TestSingleAccessMethodCompiler.class, "increment", MethodType.methodType(long.class, long.class)));
         assertThat(addOne.applyAsLong(1)).isEqualTo(2L);
         assertThat(addOne.getClass().getName().length()).isLessThan(symbolTableSizeLimit);
+    }
+
+    @Test
+    public void testSuggestedNameIsSanitized()
+            throws ReflectiveOperationException
+    {
+        LongUnaryOperator addOne = compileSingleAccessMethod(
+                "1 bad/name.type",
+                LongUnaryOperator.class,
+                lookup().findStatic(TestSingleAccessMethodCompiler.class, "increment", MethodType.methodType(long.class, long.class)));
+        assertThat(addOne.getClass().getSimpleName()).startsWith("SingleAccessMethod$1_bad_name_type/");
+        assertThat(addOne.applyAsLong(1)).isEqualTo(2);
     }
 
     @Test
@@ -183,16 +194,14 @@ public class TestSingleAccessMethodCompiler
     }
 
     @Test
-    public void testVoidReturnLegacyFailure()
+    public void testVoidReturnClassfileFailure()
             throws ReflectiveOperationException
     {
         MethodHandle target = lookup().findStatic(TestSingleAccessMethodCompiler.class, "accept", MethodType.methodType(void.class, long.class));
         assertThatThrownBy(() -> compileSingleAccessMethod("VoidAccess", VoidAccess.class, target))
                 .describedAs("GENERATE_DEFINE void return")
-                .isInstanceOf(RuntimeException.class)
-                .rootCause()
-                .isInstanceOf(VerifyError.class)
-                .hasMessageStartingWith("Control flow falls through code end");
+                .isInstanceOf(CompilationException.class)
+                .hasMessageContaining("Control flow falls through code end");
     }
 
     @Test
@@ -282,8 +291,8 @@ public class TestSingleAccessMethodCompiler
         assertEventually(new Duration(10, SECONDS), () -> {
             System.gc();
             assertThat(references.generatedClass().get()).isNull();
-            assertThat(references.classLoader().get()).isNull();
         });
+        assertThat(references.classLoader().get()).isSameAs(io.trino.util.SingleAccessMethodCompiler.class.getClassLoader());
     }
 
     private static GeneratedReferences compileAndExecuteCollectable()
