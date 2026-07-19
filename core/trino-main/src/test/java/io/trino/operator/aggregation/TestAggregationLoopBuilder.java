@@ -22,6 +22,7 @@ import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.AggregationState;
 import io.trino.spi.function.BlockIndex;
 import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import org.junit.jupiter.api.BeforeAll;
@@ -46,6 +47,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestAggregationLoopBuilder
 {
     private static final MethodHandle INPUT_FUNCTION;
+    private static final MethodHandle GROUPED_INPUT_FUNCTION;
     private static final Object LAMBDA_A = "lambda a";
     private static final Object LAMBDA_B = 1234L;
 
@@ -55,6 +57,10 @@ public class TestAggregationLoopBuilder
                     TestAggregationLoopBuilder.class,
                     "input",
                     methodType(void.class, InvocationList.class, ValueBlock.class, int.class, ValueBlock.class, int.class, Object.class, Object.class));
+            GROUPED_INPUT_FUNCTION = lookup().findStatic(
+                    TestAggregationLoopBuilder.class,
+                    "groupedInput",
+                    methodType(void.class, GroupedInvocationList.class, ValueBlock.class, int.class));
         }
         catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
@@ -120,6 +126,25 @@ public class TestAggregationLoopBuilder
         }
     }
 
+    @Test
+    public void testGroupedLoop()
+            throws Throwable
+    {
+        MethodHandle groupedLoop = buildLoop(GROUPED_INPUT_FUNCTION, 1, 1, true);
+        GroupedInvocationList state = new GroupedInvocationList();
+        ValueBlock block = new IntArrayBlock(4, Optional.empty(), new int[] {10, 20, 30, 40});
+        groupedLoop.invokeExact(AggregationMask.createSelectAll(4), new int[] {2, 1, 2, 0}, state, (Block) block);
+        assertThat(state.groupIds()).containsExactly(2, 1, 2, 0);
+    }
+
+    @Test
+    public void testLegacyGeneratedTopology()
+    {
+        Class<?> generatedClass = lookup().revealDirect(loop).getDeclaringClass();
+        assertThat(generatedClass.isHidden()).isFalse();
+        assertThat(generatedClass.getClassLoader()).isNotSameAs(AggregationLoopBuilder.class.getClassLoader());
+    }
+
     private static InvocationList buildExpectedInvocation(TestParameter keyBlock, TestParameter valueBlock, AggregationMask mask)
     {
         InvocationList invocationList = new InvocationList();
@@ -154,6 +179,14 @@ public class TestAggregationLoopBuilder
         invocationList.add(keyBlock, keyPosition, valueBlock, valuePosition, lambdaA, lambdaB);
     }
 
+    public static void groupedInput(
+            @AggregationState GroupedInvocationList invocationList,
+            @BlockPosition @SqlType("K") ValueBlock block,
+            @BlockIndex int position)
+    {
+        invocationList.addCurrentGroup();
+    }
+
     public static class InvocationList
     {
         private final List<Invocation> invocations = new ArrayList<>();
@@ -169,5 +202,37 @@ public class TestAggregationLoopBuilder
         }
 
         public record Invocation(ValueBlock keyBlock, int keyPosition, ValueBlock valueBlock, int valuePosition, Object lambdaA, Object lambdaB) {}
+    }
+
+    public static class GroupedInvocationList
+            implements GroupedAccumulatorState
+    {
+        private final List<Integer> groupIds = new ArrayList<>();
+        private int groupId;
+
+        public void addCurrentGroup()
+        {
+            groupIds.add(groupId);
+        }
+
+        public List<Integer> groupIds()
+        {
+            return ImmutableList.copyOf(groupIds);
+        }
+
+        @Override
+        public void setGroupId(int groupId)
+        {
+            this.groupId = groupId;
+        }
+
+        @Override
+        public void ensureCapacity(int size) {}
+
+        @Override
+        public long getEstimatedSize()
+        {
+            return 0;
+        }
     }
 }
