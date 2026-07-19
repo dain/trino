@@ -21,6 +21,8 @@ import io.trino.operator.window.InternalWindowIndex;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.AccumulatorStateSerializer;
@@ -33,6 +35,8 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.util.List;
 import java.util.function.LongUnaryOperator;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -41,12 +45,37 @@ import static java.util.Collections.nCopies;
 
 public final class AccumulatorCompilerTestUtils
 {
+    private static final char[] BLOCK_ENCODINGS = {'V', 'D', 'R'};
+
     private static final AccumulatorStateFactory<LongState> STATE_FACTORY = StateCompiler.generateStateFactory(LongState.class);
     private static final AccumulatorStateSerializer<LongState> STATE_SERIALIZER = StateCompiler.generateStateSerializer(LongState.class);
 
     private static final MethodHandle INPUT = methodHandle(AccumulatorCompilerTestUtils.class, "input", LongState.class, ValueBlock.class, int.class);
+    private static final MethodHandle INPUT_TWO_ARGUMENTS = methodHandle(AccumulatorCompilerTestUtils.class, "inputTwoArguments", LongState.class, ValueBlock.class, int.class, ValueBlock.class, int.class);
+    private static final MethodHandle INPUT_THREE_ARGUMENTS = methodHandle(AccumulatorCompilerTestUtils.class, "inputThreeArguments", LongState.class, ValueBlock.class, int.class, ValueBlock.class, int.class, ValueBlock.class, int.class);
+    private static final MethodHandle INPUT_FOUR_ARGUMENTS = methodHandle(AccumulatorCompilerTestUtils.class, "inputFourArguments", LongState.class, ValueBlock.class, int.class, ValueBlock.class, int.class, ValueBlock.class, int.class, ValueBlock.class, int.class);
     private static final MethodHandle INPUT_WITH_LAMBDA = methodHandle(AccumulatorCompilerTestUtils.class, "inputWithLambda", LongState.class, ValueBlock.class, int.class, LongUnaryOperator.class);
     private static final MethodHandle INPUT_TWO_STATES = methodHandle(AccumulatorCompilerTestUtils.class, "inputTwoStates", LongState.class, LongState.class, ValueBlock.class, int.class);
+    private static final MethodHandle INPUT_EIGHT = methodHandle(
+            AccumulatorCompilerTestUtils.class,
+            "inputEight",
+            LongState.class,
+            ValueBlock.class,
+            int.class,
+            ValueBlock.class,
+            int.class,
+            ValueBlock.class,
+            int.class,
+            ValueBlock.class,
+            int.class,
+            ValueBlock.class,
+            int.class,
+            ValueBlock.class,
+            int.class,
+            ValueBlock.class,
+            int.class,
+            ValueBlock.class,
+            int.class);
     private static final MethodHandle COMBINE = methodHandle(AccumulatorCompilerTestUtils.class, "combine", LongState.class, LongState.class);
     private static final MethodHandle COMBINE_WITH_LAMBDA = methodHandle(AccumulatorCompilerTestUtils.class, "combineWithLambda", LongState.class, LongState.class, LongUnaryOperator.class);
     private static final MethodHandle COMBINE_TWO_STATES = methodHandle(AccumulatorCompilerTestUtils.class, "combineTwoStates", LongState.class, LongState.class, LongState.class, LongState.class);
@@ -92,6 +121,24 @@ public final class AccumulatorCompilerTestUtils
         return new TestAggregation(signature(1, true), implementation, nullability(1, true));
     }
 
+    public static TestAggregation consumingAggregation(int argumentCount)
+    {
+        MethodHandle input = switch (argumentCount) {
+            case 1 -> INPUT;
+            case 2 -> INPUT_TWO_ARGUMENTS;
+            case 3 -> INPUT_THREE_ARGUMENTS;
+            case 4 -> INPUT_FOUR_ARGUMENTS;
+            default -> throw new IllegalArgumentException("argumentCount must be between one and four");
+        };
+        AggregationImplementation implementation = AggregationImplementation.builder()
+                .inputFunction(input)
+                .combineFunction(COMBINE)
+                .outputFunction(OUTPUT)
+                .accumulatorStateDescriptor(LongState.class, STATE_SERIALIZER, STATE_FACTORY)
+                .build();
+        return new TestAggregation(signature(argumentCount, false), implementation, nullability(argumentCount, false));
+    }
+
     public static TestAggregation twoStateAggregation()
     {
         AggregationImplementation implementation = AggregationImplementation.builder()
@@ -125,6 +172,17 @@ public final class AccumulatorCompilerTestUtils
         return new TestAggregation(signature(1, false), implementation.build(), nullability(1, false));
     }
 
+    public static TestAggregation eightArgumentAggregation()
+    {
+        AggregationImplementation implementation = AggregationImplementation.builder()
+                .inputFunction(INPUT_EIGHT)
+                .combineFunction(COMBINE)
+                .outputFunction(OUTPUT)
+                .accumulatorStateDescriptor(LongState.class, STATE_SERIALIZER, STATE_FACTORY)
+                .build();
+        return new TestAggregation(signature(8, false), implementation, nullability(8, false));
+    }
+
     private static BoundSignature signature(int argumentCount, boolean lambda)
     {
         ImmutableList.Builder<io.trino.spi.type.Type> arguments = ImmutableList.builder();
@@ -144,6 +202,65 @@ public final class AccumulatorCompilerTestUtils
     {
         Block block = block(values);
         return new Page(values.length, nCopies(argumentCount, block).toArray(Block[]::new));
+    }
+
+    public static Page mixedEightArgumentPage(int positions)
+    {
+        return mixedPage(8, positions);
+    }
+
+    public static Page mixedPage(int argumentCount, int positions)
+    {
+        Block[] blocks = new Block[argumentCount];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            int channelIndex = channel;
+            long[] values = LongStream.range(0, positions)
+                    .map(position -> channelIndex * 1_000L + position)
+                    .toArray();
+            ValueBlock valueBlock = block(values).getUnderlyingValueBlock();
+            blocks[channel] = switch (channel % 3) {
+                case 0 -> valueBlock;
+                case 1 -> DictionaryBlock.create(positions, valueBlock, IntStream.range(0, positions).map(position -> positions - position - 1).toArray());
+                case 2 -> RunLengthEncodedBlock.create(valueBlock.getSingleValueBlock(0), positions);
+                default -> throw new AssertionError();
+            };
+        }
+        return new Page(positions, blocks);
+    }
+
+    public static Page encodedPage(String shape, int positions)
+    {
+        Block[] blocks = new Block[shape.length()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            int channelIndex = channel;
+            long[] values = LongStream.range(0, positions)
+                    .map(position -> ((channelIndex + 1) * 1_000L) + position + 1)
+                    .toArray();
+            ValueBlock valueBlock = block(values).getUnderlyingValueBlock();
+            blocks[channel] = switch (shape.charAt(channel)) {
+                case 'V' -> valueBlock;
+                case 'D' -> DictionaryBlock.create(positions, valueBlock, IntStream.range(0, positions).map(position -> positions - position - 1).toArray());
+                case 'R' -> RunLengthEncodedBlock.create(valueBlock.getSingleValueBlock(positions / 2), positions);
+                default -> throw new IllegalArgumentException("Unsupported block encoding: " + shape.charAt(channel));
+            };
+        }
+        return new Page(positions, blocks);
+    }
+
+    public static String[] encodingShapes(int arguments)
+    {
+        int shapeCount = (int) Math.pow(BLOCK_ENCODINGS.length, arguments);
+        String[] shapes = new String[shapeCount];
+        for (int shapeIndex = 0; shapeIndex < shapeCount; shapeIndex++) {
+            int encodedShape = shapeIndex;
+            char[] shape = new char[arguments];
+            for (int argument = arguments - 1; argument >= 0; argument--) {
+                shape[argument] = BLOCK_ENCODINGS[encodedShape % BLOCK_ENCODINGS.length];
+                encodedShape /= BLOCK_ENCODINGS.length;
+            }
+            shapes[shapeIndex] = new String(shape);
+        }
+        return shapes;
     }
 
     public static Block block(long... values)
@@ -190,11 +307,56 @@ public final class AccumulatorCompilerTestUtils
         state.setValue(state.getValue() + lambda.applyAsLong(BIGINT.getLong(block, position)));
     }
 
+    public static void inputTwoArguments(LongState state, ValueBlock block0, int position0, ValueBlock block1, int position1)
+    {
+        state.setValue(state.getValue() + BIGINT.getLong(block0, position0) + BIGINT.getLong(block1, position1));
+    }
+
+    public static void inputThreeArguments(LongState state, ValueBlock block0, int position0, ValueBlock block1, int position1, ValueBlock block2, int position2)
+    {
+        state.setValue(state.getValue() + BIGINT.getLong(block0, position0) + BIGINT.getLong(block1, position1) + BIGINT.getLong(block2, position2));
+    }
+
+    public static void inputFourArguments(LongState state, ValueBlock block0, int position0, ValueBlock block1, int position1, ValueBlock block2, int position2, ValueBlock block3, int position3)
+    {
+        state.setValue(state.getValue() + BIGINT.getLong(block0, position0) + BIGINT.getLong(block1, position1) + BIGINT.getLong(block2, position2) + BIGINT.getLong(block3, position3));
+    }
+
     public static void inputTwoStates(LongState first, LongState second, ValueBlock block, int position)
     {
         long value = BIGINT.getLong(block, position);
         first.setValue(first.getValue() + value);
         second.setValue(second.getValue() + (value * 2));
+    }
+
+    public static void inputEight(
+            LongState state,
+            ValueBlock block0,
+            int position0,
+            ValueBlock block1,
+            int position1,
+            ValueBlock block2,
+            int position2,
+            ValueBlock block3,
+            int position3,
+            ValueBlock block4,
+            int position4,
+            ValueBlock block5,
+            int position5,
+            ValueBlock block6,
+            int position6,
+            ValueBlock block7,
+            int position7)
+    {
+        state.setValue(state.getValue()
+                + BIGINT.getLong(block0, position0)
+                + BIGINT.getLong(block1, position1)
+                + BIGINT.getLong(block2, position2)
+                + BIGINT.getLong(block3, position3)
+                + BIGINT.getLong(block4, position4)
+                + BIGINT.getLong(block5, position5)
+                + BIGINT.getLong(block6, position6)
+                + BIGINT.getLong(block7, position7));
     }
 
     public static void combine(LongState state, LongState other)
@@ -228,6 +390,11 @@ public final class AccumulatorCompilerTestUtils
         public AccumulatorFactory compile(boolean specializedLoops)
         {
             return AccumulatorCompiler.generateAccumulatorFactory(signature, implementation, nullability, specializedLoops);
+        }
+
+        public AccumulatorFactory compile()
+        {
+            return AccumulatorCompiler.generateAccumulatorFactory(signature, implementation, nullability);
         }
 
         public java.util.function.Function<List<java.util.function.Supplier<Object>>, io.trino.spi.function.WindowAccumulator> compileWindow()

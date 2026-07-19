@@ -28,8 +28,7 @@ public class TestCompilerConfig
     public void testDefaults()
     {
         assertRecordedDefaults(recordDefaults(CompilerConfig.class)
-                .setExpressionCacheSize(10_000)
-                .setSpecializeAggregationLoops(true));
+                .setExpressionCacheSize(10_000));
     }
 
     @Test
@@ -37,12 +36,10 @@ public class TestCompilerConfig
     {
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("compiler.expression-cache-size", "52")
-                .put("compiler.specialized-aggregation-loops", "false")
                 .buildOrThrow();
 
         CompilerConfig expected = new CompilerConfig()
-                .setExpressionCacheSize(52)
-                .setSpecializeAggregationLoops(false);
+                .setExpressionCacheSize(52);
 
         assertFullMapping(properties, expected);
     }

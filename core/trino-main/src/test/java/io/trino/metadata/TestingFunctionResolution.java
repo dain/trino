@@ -170,12 +170,18 @@ public class TestingFunctionResolution
 
     public TestingAggregationFunction getAggregateFunction(String name, List<TypeDescriptorProvider> parameterTypes)
     {
+        return getAggregateFunction(name, parameterTypes, true);
+    }
+
+    public TestingAggregationFunction getAggregateFunction(String name, List<TypeDescriptorProvider> parameterTypes, boolean specializedLoops)
+    {
         return inTransaction(session -> {
             ResolvedFunction resolvedFunction = metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), name, toTypes(parameterTypes));
             return new TestingAggregationFunction(
                     resolvedFunction.signature(),
                     resolvedFunction.functionNullability(),
-                    plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction));
+                    plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction),
+                    specializedLoops);
         });
     }
 

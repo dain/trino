@@ -191,7 +191,6 @@ import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.planner.AdaptivePlanner;
-import io.trino.sql.planner.CompilerConfig;
 import io.trino.sql.planner.ConnectorTableCredentialsVisitor;
 import io.trino.sql.planner.InternalConnectorExpressionEvaluator;
 import io.trino.sql.planner.LocalExecutionPlanner;
@@ -855,8 +854,7 @@ public class PlanTester
                 hashCompiler,
                 tableExecuteContextManager,
                 exchangeManagerRegistry,
-                CURRENT_NODE.getNodeVersion(),
-                new CompilerConfig());
+                CURRENT_NODE.getNodeVersion());
 
         // plan query
         LocalExecutionPlan localExecutionPlan = executionPlanner.plan(

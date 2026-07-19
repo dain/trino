@@ -46,13 +46,18 @@ public class TestingAggregationFunction
 
     public TestingAggregationFunction(BoundSignature signature, FunctionNullability functionNullability, AggregationImplementation aggregationImplementation)
     {
+        this(signature, functionNullability, aggregationImplementation, true);
+    }
+
+    public TestingAggregationFunction(BoundSignature signature, FunctionNullability functionNullability, AggregationImplementation aggregationImplementation, boolean specializedLoops)
+    {
         this.parameterTypes = signature.getArgumentTypes();
         List<Type> intermediateTypes = aggregationImplementation.getAccumulatorStateDescriptors().stream()
                 .map(stateDescriptor -> stateDescriptor.getSerializer().getSerializedType())
                 .collect(toImmutableList());
         intermediateType = (intermediateTypes.size() == 1) ? getOnlyElement(intermediateTypes) : RowType.anonymous(intermediateTypes);
         this.finalType = signature.getReturnType();
-        this.factory = generateAccumulatorFactory(signature, aggregationImplementation, functionNullability, true);
+        this.factory = generateAccumulatorFactory(signature, aggregationImplementation, functionNullability, specializedLoops);
         distinctFactory = new DistinctAccumulatorFactory(
                 factory,
                 parameterTypes,

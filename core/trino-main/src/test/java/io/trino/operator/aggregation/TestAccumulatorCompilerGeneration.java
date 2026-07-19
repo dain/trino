@@ -16,6 +16,7 @@ package io.trino.operator.aggregation;
 import com.google.common.collect.ImmutableList;
 import io.airlift.units.Duration;
 import io.trino.operator.UpdateMemory;
+import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.WindowAccumulator;
@@ -25,11 +26,17 @@ import org.junit.jupiter.api.Test;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.aggregation;
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.aggregationWithLambda;
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.block;
+import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.consumingAggregation;
+import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.eightArgumentAggregation;
+import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.encodedPage;
+import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.encodingShapes;
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.evaluate;
+import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.mixedEightArgumentPage;
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.page;
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.twoStateAggregation;
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.wideStateAggregation;
@@ -210,15 +217,61 @@ class TestAccumulatorCompilerGeneration
     void testGeometricArgumentScalingFloor()
             throws Throwable
     {
-        for (int arguments : new int[] {1, 2, 4}) {
-            AccumulatorCompilerTestUtils.TestAggregation aggregation = aggregation(arguments);
-            AccumulatorFactory factory = atStage("GENERATE_DEFINE arguments=" + arguments, () -> aggregation.compile(true));
+        for (int arguments : new int[] {1, 2, 4, 8, 16, 32, 64}) {
+            AccumulatorCompilerTestUtils.TestAggregation aggregation = atStage("BUILD_SHAPE arguments=" + arguments, () -> aggregation(arguments));
+            AccumulatorFactory factory = atStage("GENERATE_DEFINE arguments=" + arguments, aggregation::compile);
             Accumulator accumulator = atStage("CONSTRUCT arguments=" + arguments, () -> factory.createAccumulator(ImmutableList.of()));
             long result = atStage("FIRST_EXECUTION arguments=" + arguments, () -> {
                 accumulator.addInput(page(arguments, 11), AggregationMask.createSelectAll(1));
                 return evaluate(accumulator);
             });
             assertThat(result).isEqualTo(11);
+        }
+    }
+
+    @Test
+    void testWideMixedEncodingConsumesEveryChannel()
+    {
+        Accumulator accumulator = eightArgumentAggregation().compile(true).createAccumulator(ImmutableList.of());
+        accumulator.addInput(mixedEightArgumentPage(3), AggregationMask.createSelectAll(3));
+        assertThat(evaluate(accumulator)).isEqualTo(84_018);
+    }
+
+    @Test
+    void testBenchmarkAggregationsConsumeEveryChannel()
+    {
+        long[] expected = {3, 3_006, 9_006, 18_009};
+        for (int arguments = 1; arguments <= 4; arguments++) {
+            for (boolean specializedLoops : new boolean[] {false, true}) {
+                Accumulator accumulator = consumingAggregation(arguments).compile(specializedLoops).createAccumulator(ImmutableList.of());
+                accumulator.addInput(AccumulatorCompilerTestUtils.mixedPage(arguments, 3), AggregationMask.createSelectAll(3));
+                assertThat(evaluate(accumulator)).isEqualTo(expected[arguments - 1]);
+            }
+        }
+    }
+
+    @Test
+    void testSpecializedAndGenericEncodingShapesMatch()
+    {
+        int positions = 128;
+        AggregationMask all = AggregationMask.createSelectAll(positions);
+        int[] selectedPositions = IntStream.range(0, positions).filter(position -> position % 8 == 0).toArray();
+        AggregationMask selected = AggregationMask.createSelectedPositions(positions, selectedPositions, selectedPositions.length);
+
+        for (int arguments = 1; arguments <= 4; arguments++) {
+            AccumulatorCompilerTestUtils.TestAggregation aggregation = consumingAggregation(arguments);
+            AccumulatorFactory specializedFactory = aggregation.compile(true);
+            AccumulatorFactory genericFactory = aggregation.compile(false);
+            for (String shape : encodingShapes(arguments)) {
+                Page page = encodedPage(shape, positions);
+                for (AggregationMask mask : List.of(all, selected)) {
+                    Accumulator specialized = specializedFactory.createAccumulator(ImmutableList.of());
+                    Accumulator generic = genericFactory.createAccumulator(ImmutableList.of());
+                    specialized.addInput(page, mask);
+                    generic.addInput(page, mask);
+                    assertThat(evaluate(specialized)).as("shape %s mask %s", shape, mask).isEqualTo(evaluate(generic));
+                }
+            }
         }
     }
 

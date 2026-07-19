@@ -93,11 +93,22 @@ import static java.util.Objects.requireNonNull;
 
 public final class AccumulatorCompiler
 {
+    // Benchmarks show that specialized dispatch wins for changing VALUE, DICTIONARY, and RLE
+    // encodings through four arguments. Beyond this point, the 3^N generated family is too costly.
+    private static final int MAX_SPECIALIZED_LOOP_ARGUMENTS = 4;
     private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
 
     private AccumulatorCompiler() {}
 
     public static AccumulatorFactory generateAccumulatorFactory(
+            BoundSignature boundSignature,
+            AggregationImplementation implementation,
+            FunctionNullability functionNullability)
+    {
+        return generateAccumulatorFactory(boundSignature, implementation, functionNullability, true);
+    }
+
+    static AccumulatorFactory generateAccumulatorFactory(
             BoundSignature boundSignature,
             AggregationImplementation implementation,
             FunctionNullability functionNullability,
@@ -451,7 +462,7 @@ public final class AccumulatorCompiler
             Parameter mask,
             Optional<Parameter> groupIds)
     {
-        if (specializedLoops) {
+        if (specializedLoops && parameterVariables.size() <= MAX_SPECIALIZED_LOOP_ARGUMENTS) {
             MethodHandle mainLoop = buildLoop(inputFunction, stateFields.size(), parameterVariables.size(), groupIds.isPresent());
             List<BytecodeExpression> parameters = new ArrayList<>();
             parameters.add(mask);

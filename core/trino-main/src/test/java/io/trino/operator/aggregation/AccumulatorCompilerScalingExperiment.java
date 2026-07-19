@@ -26,7 +26,7 @@ public final class AccumulatorCompilerScalingExperiment
     public static void main(String[] args)
             throws Throwable
     {
-        int[] sizes = args.length == 0 ? new int[] {1, 2, 4, 5, 6} : java.util.Arrays.stream(args).mapToInt(Integer::parseInt).toArray();
+        int[] sizes = args.length == 0 ? new int[] {1, 2, 4, 5, 8, 16, 32, 64, 120, 126, 127} : java.util.Arrays.stream(args).mapToInt(Integer::parseInt).toArray();
         for (int arguments : sizes) {
             run(arguments);
         }
@@ -35,7 +35,7 @@ public final class AccumulatorCompilerScalingExperiment
     private static void run(int arguments)
             throws Throwable
     {
-        AccumulatorCompilerTestUtils.TestAggregation aggregation = aggregation(arguments);
+        AccumulatorCompilerTestUtils.TestAggregation aggregation = atStage("BUILD_SHAPE", arguments, () -> aggregation(arguments));
 
         long start = System.nanoTime();
         AccumulatorFactory factory = atStage("GENERATE_DEFINE", arguments, () -> aggregation.compile(true));
