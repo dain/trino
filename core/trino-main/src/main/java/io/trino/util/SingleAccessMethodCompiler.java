@@ -68,7 +68,7 @@ public final class SingleAccessMethodCompiler
         BytecodeExpression invocation = boundMethodHandle(adaptedMethodHandle)
                 .invoke(parameters.toArray(BytecodeExpression[]::new));
         if (method.getReturnType() == void.class) {
-            generatedMethod.body().append(invocation);
+            generatedMethod.body().append(invocation).ret();
         }
         else {
             generatedMethod.body().ret(invocation);

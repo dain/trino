@@ -13,7 +13,6 @@
  */
 package io.trino.type;
 
-import io.airlift.classfile.CompilationException;
 import io.airlift.units.Duration;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -51,6 +50,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestSingleAccessMethodCompiler
 {
+    private static long acceptedValue;
+
     @Test
     public void testGeneratedShapeAndFirstExecution()
             throws ReflectiveOperationException
@@ -194,14 +195,24 @@ public class TestSingleAccessMethodCompiler
     }
 
     @Test
-    public void testVoidReturnClassfileFailure()
+    public void testVoidReturnAndExceptionIdentity()
             throws ReflectiveOperationException
     {
-        MethodHandle target = lookup().findStatic(TestSingleAccessMethodCompiler.class, "accept", MethodType.methodType(void.class, long.class));
-        assertThatThrownBy(() -> compileSingleAccessMethod("VoidAccess", VoidAccess.class, target))
-                .describedAs("GENERATE_DEFINE void return")
-                .isInstanceOf(CompilationException.class)
-                .hasMessageContaining("Control flow falls through code end");
+        VoidAccess access = compileSingleAccessMethod(
+                "VoidAccess",
+                VoidAccess.class,
+                lookup().findStatic(TestSingleAccessMethodCompiler.class, "accept", MethodType.methodType(void.class, long.class)));
+        acceptedValue = -1;
+        access.accept(91);
+        assertThat(acceptedValue).isEqualTo(91);
+
+        VoidAccess throwing = compileSingleAccessMethod(
+                "ThrowingVoidAccess",
+                VoidAccess.class,
+                lookup().findStatic(TestSingleAccessMethodCompiler.class, "failVoid", MethodType.methodType(void.class, long.class)));
+        assertThatThrownBy(() -> throwing.accept(92))
+                .isInstanceOf(TestFailure.class)
+                .hasMessage("void value 92");
     }
 
     @Test
@@ -345,7 +356,12 @@ public class TestSingleAccessMethodCompiler
 
     private static void accept(long value)
     {
-        throw new AssertionError("void adapter should fail before execution: " + value);
+        acceptedValue = value;
+    }
+
+    private static void failVoid(long value)
+    {
+        throw new TestFailure("void value " + value);
     }
 
     private static Class<?> defineInterfaceShape(String simpleName, List<ClassDesc> parameterTypes)
