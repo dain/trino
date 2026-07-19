@@ -82,13 +82,13 @@ public class TestColumnarFilterCompiler
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
         Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
-        ColumnarFilter call = compiler.generateFilter(FILTER, layout).orElseThrow().get();
-        ColumnarFilter staticIn = compiler.generateFilter(inExpression(7, 0), layout).orElseThrow().get();
-        ColumnarFilter dynamicIn = compiler.generateFilter(inExpression(8, 1), layout, true).orElseThrow().get();
+        ColumnarFilter call = compiler.generateFilter(CHAR_VARCHAR_COERCION, FILTER, layout).orElseThrow().get();
+        ColumnarFilter staticIn = compiler.generateFilter(CHAR_VARCHAR_COERCION, inExpression(7, 0), layout).orElseThrow().get();
+        ColumnarFilter dynamicIn = compiler.generateFilter(CHAR_VARCHAR_COERCION, inExpression(8, 1), layout, true).orElseThrow().get();
 
         for (ColumnarFilter filter : ImmutableList.of(call, staticIn, dynamicIn)) {
-            assertThat(filter.getClass().getPackageName()).isEqualTo("io.trino.$gen");
-            assertThat(filter.getClass().isHidden()).isFalse();
+            assertThat(filter.getClass().getPackageName()).isEqualTo(ColumnarFilterCompiler.class.getPackageName());
+            assertThat(filter.getClass().isHidden()).isTrue();
             assertThat(filter).isInstanceOf(ColumnarFilter.class);
         }
     }

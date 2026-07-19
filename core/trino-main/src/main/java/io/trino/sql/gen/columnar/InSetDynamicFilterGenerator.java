@@ -15,20 +15,15 @@ package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
@@ -37,32 +32,30 @@ import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 import it.unimi.dsi.fastutil.longs.LongSet;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkState;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
-import static io.trino.sql.gen.BytecodeUtils.generateToString;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstanceDirect;
+import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstance;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateGetInputChannels;
 import static io.trino.sql.gen.columnar.InColumnarFilterGenerator.generateInFilterListMethod;
 import static io.trino.sql.gen.columnar.InColumnarFilterGenerator.generateInFilterRangeMethod;
-import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.FastutilSetHelper.toFastutilHashSet;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 // Generates an IN filter that reads its value set from an instance field, so one class per
@@ -76,8 +69,6 @@ public final class InSetDynamicFilterGenerator
     private final LongSet valueSet;
     private final int valueChannel;
 
-    // Returns empty when the IN predicate is not an eligible long-backed dynamic filter, so the caller
-    // falls back to the shared cache path.
     public static Optional<InSetDynamicFilterGenerator> tryCreate(In in, Map<Symbol, Integer> layout, Metadata metadata, CharVarcharCoercion charVarcharCoercion, FunctionManager functionManager)
     {
         if (!(in.value() instanceof Reference valueReference) || valueReference.type().getJavaType() != long.class) {
@@ -96,8 +87,6 @@ public final class InSetDynamicFilterGenerator
         }
 
         Type valueType = valueReference.type();
-        // Small integer IN lists compile to a lookupswitch with tiny baked data; leave them on the
-        // shared cache path where the switch is faster and retention is not a concern.
         if (InColumnarFilterGenerator.useSwitchCaseGeneration(valueType, in.valueList())) {
             return Optional.empty();
         }
@@ -114,8 +103,8 @@ public final class InSetDynamicFilterGenerator
         this.valueReference = requireNonNull(valueReference, "valueReference is null");
         this.layout = requireNonNull(layout, "layout is null");
         this.valueSet = requireNonNull(valueSet, "valueSet is null");
-        this.valueType = valueReference.type();
-        this.setClass = valueSet.getClass().asSubclass(LongSet.class);
+        valueType = valueReference.type();
+        setClass = valueSet.getClass().asSubclass(LongSet.class);
         Integer channel = layout.get(Symbol.from(valueReference));
         checkState(channel != null, "Reference not in layout: %s", valueReference.name());
         valueChannel = channel;
@@ -138,63 +127,42 @@ public final class InSetDynamicFilterGenerator
 
     public Class<? extends ColumnarFilter> generateColumnarFilter()
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(ColumnarFilter.class.getSimpleName() + "_in_dynamic", Optional.empty()),
-                type(Object.class),
-                type(ColumnarFilter.class));
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(ColumnarFilterCompiler.class.getPackageName() + ".GeneratedColumnarFilterInDynamic"))
+                .access(PUBLIC, FINAL)
+                .addInterface(ColumnarFilter.class);
+        FieldDefinition inputChannelsField = generateGetInputChannels(definition);
+        FieldDefinition valueSetField = definition.field("valueSet", setClass).access(PRIVATE, FINAL).build();
+        generateConstructor(definition, inputChannelsField, valueSetField);
 
-        FieldDefinition inputChannelsField = generateGetInputChannels(classDefinition);
-        FieldDefinition valueSetField = classDefinition.declareField(a(PRIVATE, FINAL), "valueSet", setClass);
-        generateConstructor(classDefinition, inputChannelsField, valueSetField, setClass);
+        generateInFilterRangeMethod(definition, valueReference, layout, (thisVariable, blocks, position, result) -> block(result.set(
+                thisVariable.getField(valueSetField).invoke(
+                        "contains",
+                        boolean.class,
+                        boundConstant(valueType, Type.class).invoke("getLong", long.class, blocks.get(valueChannel), position)))));
+        generateInFilterListMethod(definition, valueReference, layout, (thisVariable, blocks, position, result) -> block(result.set(
+                thisVariable.getField(valueSetField).invoke(
+                        "contains",
+                        boolean.class,
+                        boundConstant(valueType, Type.class).invoke("getLong", long.class, blocks.get(valueChannel), position)))));
 
-        generateInFilterRangeMethod(
-                classDefinition,
-                valueReference,
-                layout,
-                (scope, position, result) -> generateSetContainsCall(callSiteBinder, valueSetField, scope, position, result));
-        generateInFilterListMethod(
-                classDefinition,
-                valueReference,
-                layout,
-                (scope, position, result) -> generateSetContainsCall(callSiteBinder, valueSetField, scope, position, result));
-
-        // like every other columnar filter class, describe itself in debuggers and logs; the
-        // bound value set is not included, since it can be arbitrarily large and this class is
-        // shared across dynamic filters that each bind their own set as a constructor argument
         String description = ColumnarFilter.class.getSimpleName() + "{IN dynamic filter, valueType=" + valueType + "}";
-        generateToString(classDefinition, callSiteBinder.bind(description, Object.class));
+        definition.method("toString", String.class)
+                .access(PUBLIC)
+                .body()
+                .ret(boundConstant(description, String.class));
 
-        return createClassInstanceDirect(callSiteBinder, classDefinition);
+        return createClassInstance(definition);
     }
 
-    private static void generateConstructor(ClassDefinition classDefinition, FieldDefinition inputChannelsField, FieldDefinition valueSetField, Class<? extends LongSet> setClass)
+    private void generateConstructor(ClassDefinition definition, FieldDefinition inputChannelsField, FieldDefinition valueSetField)
     {
-        Parameter inputChannelsParam = arg("inputChannels", InputChannels.class);
-        Parameter valueSetParam = arg("valueSet", setClass);
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), inputChannelsParam, valueSetParam);
-
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-        body.append(thisVariable.setField(inputChannelsField, inputChannelsParam));
-        body.append(thisVariable.setField(valueSetField, valueSetParam));
-        body.ret();
-    }
-
-    private BytecodeBlock generateSetContainsCall(CallSiteBinder binder, FieldDefinition valueSetField, Scope scope, BytecodeExpression position, Variable result)
-    {
-        Type valueType = valueReference.type();
-        BytecodeExpression value = constantType(binder, valueType)
-                .invoke("getLong", long.class, scope.getVariable("block_" + valueChannel), position);
-        return new BytecodeBlock()
-                .comment("valueSet.contains(<stackValue>)")
-                .append(result.set(scope.getThis()
-                        .getField(valueSetField)
-                        .invoke("contains", boolean.class, value)));
+        Parameter inputChannels = arg("inputChannels", InputChannels.class);
+        Parameter valueSet = arg("valueSet", setClass);
+        MethodDefinition constructor = definition.constructor(inputChannels, valueSet).access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(inputChannelsField, inputChannels))
+                .append(constructor.thisVariable().setField(valueSetField, valueSet))
+                .ret();
     }
 }

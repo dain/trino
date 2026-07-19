@@ -16,18 +16,16 @@ package io.trino.sql.gen.columnar;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Primitives;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.control.SwitchStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.instruction.LabelNode;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.SwitchStatement;
+import io.airlift.classfile.Variable;
 import io.airlift.slice.Slice;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
@@ -39,9 +37,7 @@ import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.Binding;
-import io.trino.sql.gen.CallSiteBinder;
-import io.trino.sql.gen.ClassTemplateCache;
+import io.trino.sql.gen.ClassfileClassTemplateCache;
 import io.trino.sql.gen.InCodeGenerator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -51,29 +47,24 @@ import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.util.FastutilSetHelper;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.control.SwitchStatement.switchBuilder;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.instruction.JumpInstruction.jump;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantTrue;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
@@ -81,18 +72,17 @@ import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstanceWithoutTemplate;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.declareBlockVariables;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateBlockMayHaveNull;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateBlockPositionNotNull;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateGetInputChannels;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.updateOutputPositions;
-import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.FastutilSetHelper.isDirectLongComparisonValidType;
 import static io.trino.util.FastutilSetHelper.toFastutilHashSet;
 import static java.lang.Math.toIntExact;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class InColumnarFilterGenerator
@@ -145,118 +135,76 @@ public class InColumnarFilterGenerator
         useSwitchCase = useSwitchCaseGeneration(valueType, expressions);
     }
 
-    public Class<? extends ColumnarFilter> generateColumnarFilter(ClassTemplateCache<ColumnarFilter> templates, Expression filter)
+    public Class<? extends ColumnarFilter> generateColumnarFilter(ClassfileClassTemplateCache<ColumnarFilter> templates, Expression filter)
     {
-        // the bound lookup set and any switch labels derive from the constant values, so this
-        // could never serve as a template; skip the template key's structural traversal and
-        // expression copy, which for a large IN list is wasted work on every compilation
+        // The retained set and switch labels depend on the literal values, so this class cannot
+        // reuse a structural template. Avoid the template-key traversal for large IN lists.
         return createClassInstanceWithoutTemplate(templates, filter, this::defineFilterClass);
     }
 
-    private ClassDefinition defineFilterClass(CallSiteBinder callSiteBinder)
+    private ClassDefinition defineFilterClass(ClassfileClassTemplateCache.Bindings bindings)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(ColumnarFilter.class.getSimpleName() + "_in", Optional.empty()),
-                type(Object.class),
-                type(ColumnarFilter.class));
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(ColumnarFilterCompiler.class.getPackageName() + ".GeneratedColumnarFilterIn"))
+                .access(PUBLIC, FINAL)
+                .addInterface(ColumnarFilter.class);
 
-        FieldDefinition inputChannelsField = generateGetInputChannels(classDefinition);
-        generateConstructor(classDefinition, inputChannelsField);
+        FieldDefinition inputChannelsField = generateGetInputChannels(definition);
+        generateConstructor(definition, inputChannelsField);
 
         Type valueType = valueReference.type();
         Set<?> constantValuesSet = toFastutilHashSet(constantValues, valueType, hashCodeMethodHandle, equalsMethodHandle);
-        Binding constant = callSiteBinder.bind(constantValuesSet, constantValuesSet.getClass());
+        generateInFilterRangeMethod(definition, valueReference, layout, (_, blocks, position, result) -> generateSetContainsCall(blocks, constantValuesSet, position, result));
+        generateInFilterListMethod(definition, valueReference, layout, (_, blocks, position, result) -> generateSetContainsCall(blocks, constantValuesSet, position, result));
 
-        generateInFilterRangeMethod(
-                classDefinition,
-                valueReference,
-                layout,
-                (scope, position, result) -> generateSetContainsCall(callSiteBinder, scope, constantValuesSet, constant, position, result));
-        generateInFilterListMethod(
-                classDefinition,
-                valueReference,
-                layout,
-                (scope, position, result) -> generateSetContainsCall(callSiteBinder, scope, constantValuesSet, constant, position, result));
-
-        return classDefinition;
+        return definition;
     }
 
-    private static void generateConstructor(ClassDefinition classDefinition, FieldDefinition inputChannelsField)
+    private static void generateConstructor(ClassDefinition definition, FieldDefinition inputChannelsField)
     {
-        Parameter inputChannelsParam = arg("inputChannels", InputChannels.class);
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), inputChannelsParam);
-
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
-        body.append(thisVariable.setField(inputChannelsField, inputChannelsParam));
-        body.ret();
+        Parameter inputChannels = arg("inputChannels", InputChannels.class);
+        MethodDefinition constructor = definition.constructor(inputChannels).access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(inputChannelsField, inputChannels))
+                .ret();
     }
 
-    private BytecodeBlock generateSetContainsCall(CallSiteBinder binder, Scope scope, Set<?> constantValuesSet, Binding constant, BytecodeExpression position, Variable result)
+    private CodeBlock generateSetContainsCall(Map<Integer, Variable> blocks, Set<?> constantValuesSet, BytecodeExpression position, Variable result)
     {
         Type valueType = valueReference.type();
         Class<?> javaType = valueType.getJavaType();
-
         Class<?> callType = javaType;
         if (!callType.isPrimitive() && callType != Slice.class) {
             callType = Object.class;
         }
         String methodName = "get" + Primitives.wrap(callType).getSimpleName();
-        BytecodeExpression value = constantType(binder, valueType)
-                .invoke(methodName, callType, scope.getVariable("block_" + valueChannel), position);
+        BytecodeExpression value = boundConstant(valueType, Type.class)
+                .invoke(methodName, callType, blocks.get(valueChannel), position);
         if (callType != javaType) {
             value = value.cast(javaType);
         }
 
         if (useSwitchCase) {
-            LabelNode end = new LabelNode("end");
-            LabelNode match = new LabelNode("match");
-            LabelNode defaultLabel = new LabelNode("default");
-
-            SwitchStatement.SwitchBuilder switchBuilder = switchBuilder();
-            BytecodeBlock matchBlock = new BytecodeBlock()
-                    .setDescription("match")
-                    .visitLabel(match)
-                    .append(result.set(constantTrue()))
-                    .gotoLabel(end);
-            BytecodeBlock defaultCaseBlock = new BytecodeBlock()
-                    .setDescription("default")
-                    .visitLabel(defaultLabel)
-                    .append(result.set(constantFalse()))
-                    .gotoLabel(end);
+            SwitchStatement.Builder switchBuilder = SwitchStatement.builder().expression(value.cast(int.class));
             for (Object constantValue : constantValues) {
-                switchBuilder.addCase(toIntExact((Long) constantValue), jump(match));
+                switchBuilder.caseValue(toIntExact((Long) constantValue), result.set(constantTrue()));
             }
-            switchBuilder.defaultCase(jump(defaultLabel));
-
-            Variable expression = scope.createTempVariable(javaType);
-            return new BytecodeBlock()
-                    .comment("lookupSwitch(<stackValue>))")
-                    .append(expression.set(value))
-                    .append(new IfStatement()
-                            .condition(invokeStatic(InCodeGenerator.class, "isInteger", boolean.class, expression))
-                            .ifFalse(new BytecodeBlock()
-                                    .gotoLabel(defaultLabel)))
-                    .append(switchBuilder.expression(expression.cast(int.class)).build())
-                    .append(matchBlock)
-                    .append(defaultCaseBlock)
-                    .visitLabel(end);
+            switchBuilder.defaultCase(result.set(constantFalse()));
+            return blockBuilder()
+                    .append(IfStatement.builder()
+                            .condition(invokeStatic(InCodeGenerator.class, "isInteger", boolean.class, value))
+                            .then(switchBuilder.build())
+                            .otherwise(result.set(constantFalse()))
+                            .build())
+                    .build();
         }
-        return new BytecodeBlock()
-                .comment("inListSet.contains(<stackValue>)")
-                .append(new BytecodeBlock()
-                        .comment("value")
-                        .append(value)
-                        .comment("set")
-                        .append(loadConstant(constant))
-                        .invokeStatic(FastutilSetHelper.class, "in", boolean.class, javaType.isPrimitive() ? javaType : Object.class, constantValuesSet.getClass())
-                        .putVariable(result));
+        BytecodeExpression callValue = javaType.isPrimitive() ? value : value.cast(Object.class);
+        return block(result.set(invokeStatic(
+                FastutilSetHelper.class,
+                "in",
+                boolean.class,
+                callValue,
+                boundConstant(constantValuesSet, constantValuesSet.getClass()))));
     }
 
     private static boolean isDeterminateConstant(Expression expression, MethodHandle isIndeterminateFunction)
@@ -265,8 +213,6 @@ public class InColumnarFilterGenerator
             return false;
         }
         Object value = constantExpression.value();
-        // NULL constants are skipped as they do not satisfy IN filter
-        // NULL positions will need to be handled differently to allow IN filters to be composed (e.g. NOT IN)
         if (value == null) {
             return false;
         }
@@ -281,22 +227,12 @@ public class InColumnarFilterGenerator
 
     static boolean useSwitchCaseGeneration(Type type, List<Expression> values)
     {
-        // FastutilSetHelper#in does not work correctly for indeterminate values stored in structural types
-        // https://github.com/trinodb/trino/issues/17213
-        // Until we support HASH_SWITCH strategy for code generation here, we treat structural type as an unsupported case
-        // and fall back to existing expression evaluator for small lists
         if (type instanceof ArrayType || type instanceof MapType || type instanceof RowType) {
             throw new UnsupportedOperationException("Structural type not supported");
         }
         if (values.size() >= 8) {
-            // Lookup in Set is generally faster than switch case for not super tiny IN lists.
-            // Tipping point is between 5 and 10 (using round 8)
             return false;
         }
-
-        // A white-list is used to select types eligible for switch case generation.
-        // For other types the long representation is not a faithful identity, e.g. REAL NaN
-        // is equal to itself bit-wise, but the EQUAL operator returns false for it.
         if (!isDirectLongComparisonValidType(type)) {
             return false;
         }
@@ -305,8 +241,6 @@ public class InColumnarFilterGenerator
                 throw new UnsupportedOperationException("IN clause columnar evaluation is supported only on input reference against constants");
             }
             Object constant = constantExpression.value();
-            // NULL constants are skipped as they do not satisfy IN filter
-            // NULL positions will need to be handled differently to allow IN filters to be composed (e.g. NOT IN)
             if (constant == null) {
                 continue;
             }
@@ -318,61 +252,41 @@ public class InColumnarFilterGenerator
         return true;
     }
 
-    // Emits the per-position membership test for a single-column IN filter, setting result to the outcome.
     @FunctionalInterface
     interface ContainsCallGenerator
     {
-        BytecodeBlock generate(Scope scope, BytecodeExpression position, Variable result);
+        CodeBlock generate(Variable thisVariable, Map<Integer, Variable> blocks, BytecodeExpression position, Variable result);
     }
 
-    static void generateInFilterRangeMethod(ClassDefinition classDefinition, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
+    static void generateInFilterRangeMethod(ClassDefinition definition, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
     {
         Parameter session = arg("session", ConnectorSession.class);
         Parameter outputPositions = arg("outputPositions", int[].class);
         Parameter offset = arg("offset", int.class);
         Parameter size = arg("size", int.class);
         Parameter page = arg("page", SourcePage.class);
+        MethodDefinition method = definition.method("filterPositionsRange", int.class, session, outputPositions, offset, size, page).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
 
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filterPositionsRange",
-                type(int.class),
-                ImmutableList.of(session, outputPositions, offset, size, page));
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
+        Map<Integer, Variable> blocks = declareBlockVariables(ImmutableList.of(valueReference), layout, page, body);
+        Variable outputPositionsCount = body.declare("outputPositionsCount", constantInt(0));
+        Variable position = body.declare(int.class, "position");
+        Variable result = body.declare(boolean.class, "result");
 
-        declareBlockVariables(ImmutableList.of(valueReference), layout, page, scope, body);
-
-        Variable outputPositionsCount = scope.declareVariable("outputPositionsCount", body, constantInt(0));
-        Variable position = scope.declareVariable(int.class, "position");
-        Variable result = scope.declareVariable(boolean.class, "result");
-
-        IfStatement ifStatement = new IfStatement()
-                .condition(generateBlockMayHaveNull(ImmutableList.of(valueReference), layout, scope));
-        body.append(ifStatement);
-
-        ifStatement.ifTrue(new ForLoop("nullable range based loop")
-                .initialize(position.set(offset))
-                .condition(lessThan(position, add(offset, size)))
-                .update(position.increment())
-                .body(new IfStatement()
-                        .condition(generateBlockPositionNotNull(ImmutableList.of(valueReference), layout, scope, position))
-                        .ifTrue(new BytecodeBlock()
-                                .append(containsCall.generate(scope, position, result))
-                                .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount)))));
-
-        ifStatement.ifFalse(new ForLoop("non-nullable range based loop")
-                .initialize(position.set(offset))
-                .condition(lessThan(position, add(offset, size)))
-                .update(position.increment())
-                .body(new BytecodeBlock()
-                        .append(containsCall.generate(scope, position, result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))));
-
-        body.append(outputPositionsCount.ret());
+        CodeBlock nullableBody = block(IfStatement.builder()
+                .condition(generateBlockPositionNotNull(ImmutableList.of(valueReference), layout, blocks, position))
+                .then(block(containsCall.generate(method.thisVariable(), blocks, position, result), updateOutputPositions(result, position, outputPositions, outputPositionsCount)))
+                .build());
+        CodeBlock nonNullableBody = block(containsCall.generate(method.thisVariable(), blocks, position, result), updateOutputPositions(result, position, outputPositions, outputPositionsCount));
+        body.append(IfStatement.builder()
+                .condition(generateBlockMayHaveNull(ImmutableList.of(valueReference), layout, blocks))
+                .then(rangeLoop(position, offset, size, nullableBody))
+                .otherwise(rangeLoop(position, offset, size, nonNullableBody))
+                .build());
+        body.ret(outputPositionsCount);
     }
 
-    static void generateInFilterListMethod(ClassDefinition classDefinition, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
+    static void generateInFilterListMethod(ClassDefinition definition, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
     {
         Parameter session = arg("session", ConnectorSession.class);
         Parameter outputPositions = arg("outputPositions", int[].class);
@@ -380,47 +294,40 @@ public class InColumnarFilterGenerator
         Parameter offset = arg("offset", int.class);
         Parameter size = arg("size", int.class);
         Parameter page = arg("page", SourcePage.class);
+        MethodDefinition method = definition.method("filterPositionsList", int.class, session, outputPositions, activePositions, offset, size, page).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
 
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filterPositionsList",
-                type(int.class),
-                ImmutableList.of(session, outputPositions, activePositions, offset, size, page));
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
+        Map<Integer, Variable> blocks = declareBlockVariables(ImmutableList.of(valueReference), layout, page, body);
+        Variable outputPositionsCount = body.declare("outputPositionsCount", constantInt(0));
+        Variable index = body.declare(int.class, "index");
+        Variable position = body.declare(int.class, "position");
+        Variable result = body.declare(boolean.class, "result");
 
-        declareBlockVariables(ImmutableList.of(valueReference), layout, page, scope, body);
+        CodeBlock nullableBody = block(
+                position.set(activePositions.getElement(index)),
+                IfStatement.builder()
+                        .condition(generateBlockPositionNotNull(ImmutableList.of(valueReference), layout, blocks, position))
+                        .then(block(containsCall.generate(method.thisVariable(), blocks, position, result), updateOutputPositions(result, position, outputPositions, outputPositionsCount)))
+                        .build());
+        CodeBlock nonNullableBody = block(
+                position.set(activePositions.getElement(index)),
+                containsCall.generate(method.thisVariable(), blocks, position, result),
+                updateOutputPositions(result, position, outputPositions, outputPositionsCount));
+        body.append(IfStatement.builder()
+                .condition(generateBlockMayHaveNull(ImmutableList.of(valueReference), layout, blocks))
+                .then(rangeLoop(index, offset, size, nullableBody))
+                .otherwise(rangeLoop(index, offset, size, nonNullableBody))
+                .build());
+        body.ret(outputPositionsCount);
+    }
 
-        Variable outputPositionsCount = scope.declareVariable("outputPositionsCount", body, constantInt(0));
-        Variable index = scope.declareVariable(int.class, "index");
-        Variable position = scope.declareVariable(int.class, "position");
-        Variable result = scope.declareVariable(boolean.class, "result");
-
-        IfStatement ifStatement = new IfStatement()
-                .condition(generateBlockMayHaveNull(ImmutableList.of(valueReference), layout, scope));
-        body.append(ifStatement);
-
-        ifStatement.ifTrue(new ForLoop("nullable positions loop")
-                .initialize(index.set(offset))
-                .condition(lessThan(index, add(offset, size)))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(position.set(activePositions.getElement(index)))
-                        .append(new IfStatement()
-                                .condition(generateBlockPositionNotNull(ImmutableList.of(valueReference), layout, scope, position))
-                                .ifTrue(new BytecodeBlock()
-                                        .append(containsCall.generate(scope, position, result))
-                                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))))));
-
-        ifStatement.ifFalse(new ForLoop("non-nullable positions loop")
-                .initialize(index.set(offset))
-                .condition(lessThan(index, add(offset, size)))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(position.set(activePositions.getElement(index)))
-                        .append(containsCall.generate(scope, position, result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))));
-
-        body.append(outputPositionsCount.ret());
+    private static ForLoop rangeLoop(Variable variable, BytecodeExpression offset, BytecodeExpression size, CodeBlock body)
+    {
+        return ForLoop.builder()
+                .initialize(variable.set(offset))
+                .condition(variable.lessThan(offset.add(size)))
+                .update(variable.increment())
+                .body(body)
+                .build();
     }
 }

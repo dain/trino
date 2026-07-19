@@ -13,20 +13,18 @@
  */
 package io.trino.sql.gen.columnar;
 
-import com.google.common.base.Throwables;
 import com.google.common.cache.CacheBuilder;
-import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.expression.BytecodeExpressions;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.CompilationException;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.airlift.log.Logger;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
@@ -38,8 +36,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
-import io.trino.sql.gen.CallSiteBinder;
-import io.trino.sql.gen.ClassTemplateCache;
+import io.trino.sql.gen.ClassfileClassTemplateCache;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
@@ -50,32 +47,27 @@ import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import jakarta.annotation.Nullable;
-import org.objectweb.asm.MethodTooLargeException;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.inlineIf;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantTrue;
+import static io.airlift.classfile.BytecodeExpressions.inlineIf;
+import static io.airlift.classfile.CodeBlock.block;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
@@ -84,14 +76,17 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
 import static io.trino.sql.gen.columnar.IsNotNullColumnarFilter.createIsNotNullColumnarFilter;
 import static io.trino.sql.gen.columnar.IsNullColumnarFilter.createIsNullColumnarFilter;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.Reflection.constructorMethodHandle;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public class ColumnarFilterCompiler
 {
     private static final Logger log = Logger.get(ColumnarFilterCompiler.class);
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
 
     private final PlannerContext plannerContext;
     private final FunctionManager functionManager;
@@ -101,8 +96,7 @@ public class ColumnarFilterCompiler
     private final CacheStatsMBean filterCacheStats;
     // One generated IN class per (value type, set class), shared across dynamic filters.
     private final NonEvictableCache<InSetDynamicFilterKey, Class<? extends ColumnarFilter>> inSetDynamicFilterCache;
-    // Structurally identical filters with different literals share one compiled template
-    private final ClassTemplateCache<ColumnarFilter> filterTemplates;
+    private final ClassfileClassTemplateCache<ColumnarFilter> filterTemplates;
 
     @Inject
     public ColumnarFilterCompiler(PlannerContext plannerContext, CompilerConfig config)
@@ -115,7 +109,7 @@ public class ColumnarFilterCompiler
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.functionManager = plannerContext.getFunctionManager();
         this.metadata = plannerContext.getMetadata();
-        this.filterTemplates = new ClassTemplateCache<>(ColumnarFilter.class, expressionCacheSize);
+        filterTemplates = new ClassfileClassTemplateCache<>(ColumnarFilter.class, expressionCacheSize, MethodHandles.lookup());
         if (expressionCacheSize > 0) {
             filterCache = buildNonEvictableCache(
                     CacheBuilder.newBuilder()
@@ -197,8 +191,6 @@ public class ColumnarFilterCompiler
         if (filterClass.isEmpty()) {
             return Optional.empty();
         }
-        // resolved once: the supplier runs per split, and getConstructor scans the members
-        // and copies the Constructor on every call
         MethodHandle constructor = filterConstructor(filterClass.get(), InputChannels.class);
         return Optional.of(() -> {
             try {
@@ -280,59 +272,50 @@ public class ColumnarFilterCompiler
 
     static FieldDefinition generateGetInputChannels(ClassDefinition classDefinition)
     {
-        FieldDefinition inputChannelsField = classDefinition.declareField(a(PRIVATE, FINAL), "inputChannels", InputChannels.class);
+        FieldDefinition inputChannelsField = classDefinition.field("inputChannels", InputChannels.class).access(PRIVATE, FINAL).build();
 
-        MethodDefinition getInputChannelsMethod = classDefinition.declareMethod(a(PUBLIC), "getInputChannels", type(InputChannels.class));
-        getInputChannelsMethod.getBody()
-                .append(getInputChannelsMethod.getThis().getField(inputChannelsField))
-                .retObject();
+        MethodDefinition getInputChannelsMethod = classDefinition.method("getInputChannels", InputChannels.class).access(PUBLIC);
+        getInputChannelsMethod.body().ret(getInputChannelsMethod.thisVariable().getField(inputChannelsField));
 
         return inputChannelsField;
     }
 
-    static Class<? extends ColumnarFilter> createClassInstance(ClassTemplateCache<ColumnarFilter> templates, Expression filter, Function<CallSiteBinder, ClassDefinition> generator)
-    {
-        return wrapCompilation(() -> templates.defineClass(filter, ImmutableList.of(), generator));
-    }
-
-    // for a filter the caller already knows can never serve as a template, like an IN list,
-    // so the template key's structural traversal and expression copy are skipped entirely
-    static Class<? extends ColumnarFilter> createClassInstanceWithoutTemplate(ClassTemplateCache<ColumnarFilter> templates, Expression filter, Function<CallSiteBinder, ClassDefinition> generator)
-    {
-        return wrapCompilation(() -> templates.defineClassWithoutTemplate(filter, ImmutableList.of(), generator));
-    }
-
-    // for generated classes that are already shared across constant values, like the
-    // dynamic filter IN class, which receives its value set as a constructor argument
-    static Class<? extends ColumnarFilter> createClassInstanceDirect(CallSiteBinder binder, ClassDefinition classDefinition)
-    {
-        return wrapCompilation(() -> defineHiddenClass(classDefinition, ColumnarFilter.class, binder.getClassData()));
-    }
-
-    private static Class<? extends ColumnarFilter> wrapCompilation(Supplier<Class<? extends ColumnarFilter>> compilation)
+    static Class<? extends ColumnarFilter> createClassInstance(ClassDefinition classDefinition)
     {
         try {
-            return compilation.get();
+            return HIDDEN_CLASS_DEFINER.defineClass(classDefinition.build()).lookupClass().asSubclass(ColumnarFilter.class);
         }
-        catch (Exception e) {
-            throw handleCompilationError(e);
+        catch (CompilationException e) {
+            if (e.getMessage().contains("above the configured hard limit")) {
+                throw new TrinoException(
+                        QUERY_EXCEEDED_COMPILER_LIMIT,
+                        "Query exceeded maximum filters. Please reduce the number of filters referenced and re-run the query.",
+                        e);
+            }
+            throw new TrinoException(COMPILER_ERROR, e);
         }
     }
 
-    private static TrinoException handleCompilationError(Exception e)
+    static Class<? extends ColumnarFilter> createClassInstance(
+            ClassfileClassTemplateCache<ColumnarFilter> templates,
+            Expression filter,
+            ClassfileClassTemplateCache.Generator generator)
     {
-        if (Throwables.getRootCause(e) instanceof MethodTooLargeException) {
-            return new TrinoException(
-                    QUERY_EXCEEDED_COMPILER_LIMIT,
-                    "Query exceeded maximum filters. Please reduce the number of filters referenced and re-run the query.",
-                    e);
-        }
-        return new TrinoException(COMPILER_ERROR, e.getCause());
+        return templates.defineClass(filter, List.of(), generator);
     }
 
-    static void declareBlockVariables(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Parameter page, Scope scope, BytecodeBlock body)
+    static Class<? extends ColumnarFilter> createClassInstanceWithoutTemplate(
+            ClassfileClassTemplateCache<ColumnarFilter> templates,
+            Expression filter,
+            ClassfileClassTemplateCache.Generator generator)
+    {
+        return templates.defineClassWithoutTemplate(filter, List.of(), generator);
+    }
+
+    static Map<Integer, Variable> declareBlockVariables(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Parameter page, CodeBlock.Builder body)
     {
         Set<Integer> inputFields = new HashSet<>(); // There may be multiple References on the same input block
+        Map<Integer, Variable> blocks = new HashMap<>();
         for (Expression expression : expressions) {
             if (!(expression instanceof Reference reference)) {
                 continue;
@@ -342,23 +325,18 @@ public class ColumnarFilterCompiler
             if (inputFields.contains(field)) {
                 continue;
             }
-            scope.declareVariable(
-                    "block_" + field,
-                    body,
-                    page.invoke(
-                            "getBlock",
-                            Block.class,
-                            constantInt(field)));
+            blocks.put(field, body.declare("block_" + field, page.invoke("getBlock", Block.class, constantInt(field))));
             inputFields.add(field);
         }
+        return blocks;
     }
 
-    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope)
+    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Map<Integer, Variable> blocks)
     {
-        return generateBlockMayHaveNull(expressions, layout, nCopies(expressions.size(), false), scope);
+        return generateBlockMayHaveNull(expressions, layout, nCopies(expressions.size(), false), blocks);
     }
 
-    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope)
+    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Map<Integer, Variable> blocks)
     {
         checkArgument(
                 expressions.size() == isNullableArgument.size(),
@@ -372,20 +350,18 @@ public class ColumnarFilterCompiler
             if (expression instanceof Reference reference && !isNullableArgument.get(i)) {
                 Integer field = layout.get(Symbol.from(reference));
                 checkState(field != null, "Reference not in layout: %s", reference.name());
-                mayHaveNull = BytecodeExpressions.or(
-                        mayHaveNull,
-                        scope.getVariable("block_" + field).invoke("mayHaveNull", boolean.class));
+                mayHaveNull = mayHaveNull.or(blocks.get(field).invoke("mayHaveNull", boolean.class));
             }
         }
         return mayHaveNull;
     }
 
-    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope, Variable position)
+    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Map<Integer, Variable> blocks, BytecodeExpression position)
     {
-        return generateBlockPositionNotNull(expressions, layout, nCopies(expressions.size(), false), scope, position);
+        return generateBlockPositionNotNull(expressions, layout, nCopies(expressions.size(), false), blocks, position);
     }
 
-    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope, Variable position)
+    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Map<Integer, Variable> blocks, BytecodeExpression position)
     {
         checkArgument(
                 expressions.size() == isNullableArgument.size(),
@@ -399,19 +375,16 @@ public class ColumnarFilterCompiler
             if (expression instanceof Reference reference && !isNullableArgument.get(i)) {
                 Integer field = layout.get(Symbol.from(reference));
                 checkState(field != null, "Reference not in layout: %s", reference.name());
-                isNotNull = BytecodeExpressions.and(
-                        isNotNull,
-                        BytecodeExpressions.not(scope.getVariable("block_" + field).invoke("isNull", boolean.class, position)));
+                isNotNull = isNotNull.and(blocks.get(field).invoke("isNull", boolean.class, position).not());
             }
         }
         return isNotNull;
     }
 
-    static BytecodeBlock updateOutputPositions(Variable result, Variable position, Parameter outputPositions, Variable outputPositionsCount)
+    static CodeBlock updateOutputPositions(Variable result, BytecodeExpression position, Parameter outputPositions, Variable outputPositionsCount)
     {
-        return new BytecodeBlock()
-                .append(outputPositions.setElement(outputPositionsCount, position))
-                .append(outputPositionsCount.set(
-                        add(outputPositionsCount, inlineIf(result, constantInt(1), constantInt(0)))));
+        return block(
+                outputPositions.setElement(outputPositionsCount, position),
+                outputPositionsCount.set(outputPositionsCount.add(inlineIf(result, constantInt(1), constantInt(0)))));
     }
 }
