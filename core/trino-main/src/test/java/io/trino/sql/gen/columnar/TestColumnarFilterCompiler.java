@@ -78,6 +78,22 @@ public class TestColumnarFilterCompiler
     }
 
     @Test
+    public void testGeneratedClassShape()
+    {
+        ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        ColumnarFilter call = compiler.generateFilter(FILTER, layout).orElseThrow().get();
+        ColumnarFilter staticIn = compiler.generateFilter(inExpression(7, 0), layout).orElseThrow().get();
+        ColumnarFilter dynamicIn = compiler.generateFilter(inExpression(8, 1), layout, true).orElseThrow().get();
+
+        for (ColumnarFilter filter : ImmutableList.of(call, staticIn, dynamicIn)) {
+            assertThat(filter.getClass().getPackageName()).isEqualTo("io.trino.$gen");
+            assertThat(filter.getClass().isHidden()).isFalse();
+            assertThat(filter).isInstanceOf(ColumnarFilter.class);
+        }
+    }
+
+    @Test
     public void testDynamicFilterInReusesGeneratedClass()
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
@@ -115,9 +131,15 @@ public class TestColumnarFilterCompiler
         assertThat(filter1.toString()).startsWith("ColumnarFilter{IN dynamic filter");
 
         SourcePage page = filter1.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 10))));
-        int[] output = new int[10];
+        int[] output1 = new int[10];
         // matches values 1, 3, 5, 7, 9
-        assertThat(filter1.filterPositionsRange(SESSION, output, 0, 10, page)).isEqualTo(5);
+        assertThat(filter1.filterPositionsRange(SESSION, output1, 0, 10, page)).isEqualTo(5);
+        assertThat(output1).startsWith(1, 3, 5, 7, 9);
+
+        int[] output2 = new int[10];
+        // The second instance has an independent value set despite sharing the hidden class
+        assertThat(filter2.filterPositionsRange(SESSION, output2, 0, 10, page)).isEqualTo(5);
+        assertThat(output2).startsWith(0, 2, 4, 6, 8);
     }
 
     @Test
@@ -261,5 +283,13 @@ public class TestColumnarFilterCompiler
         SourcePage page = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 5))));
         int[] output = new int[5];
         return filter.filterPositionsRange(SESSION, output, 0, 5, page);
+    }
+
+    private static Expression inExpression(int size, int start)
+    {
+        Reference reference = new Reference(BIGINT, "$col_0");
+        return new In(reference, java.util.stream.IntStream.range(start, start + size)
+                .mapToObj(value -> (Expression) new Constant(BIGINT, (long) value))
+                .toList());
     }
 }
