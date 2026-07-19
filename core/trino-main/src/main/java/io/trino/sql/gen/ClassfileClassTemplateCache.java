@@ -28,21 +28,22 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
 import io.trino.sql.ir.ExpressionTreeRewriter;
+import io.trino.sql.ir.In;
 import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandles;
-import java.util.ArrayDeque;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.BytecodeExpressions.classData;
 import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantNull;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.sql.ir.IrUtils.preOrder;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
@@ -74,12 +75,12 @@ public final class ClassfileClassTemplateCache<T>
 
     public static final class Bindings
     {
-        private final Map<Constant, ArrayDeque<Integer>> literalOrdinals = new IdentityHashMap<>();
+        private final Map<Constant, Integer> literalOrdinals = new IdentityHashMap<>();
 
         private Bindings(List<Constant> literals)
         {
             for (int ordinal = 0; ordinal < literals.size(); ordinal++) {
-                literalOrdinals.computeIfAbsent(literals.get(ordinal), _ -> new ArrayDeque<>()).add(ordinal);
+                literalOrdinals.putIfAbsent(literals.get(ordinal), ordinal);
             }
         }
 
@@ -93,11 +94,10 @@ public final class ClassfileClassTemplateCache<T>
             if (javaType == boolean.class) {
                 return constantBoolean((Boolean) constant.value());
             }
-            ArrayDeque<Integer> ordinals = literalOrdinals.get(constant);
-            if (ordinals == null || ordinals.isEmpty()) {
+            Integer ordinal = literalOrdinals.get(constant);
+            if (ordinal == null) {
                 throw new IllegalArgumentException("Constant is not part of the template expression: " + constant);
             }
-            int ordinal = ordinals.removeFirst();
             return classData(TemplateData.class)
                     .invoke("literal", Object.class, constantInt(ordinal))
                     .cast(javaType);
@@ -113,7 +113,7 @@ public final class ClassfileClassTemplateCache<T>
         {
             this.literals = literals.stream()
                     .map(Constant::value)
-                    .collect(ImmutableList.toImmutableList());
+                    .collect(toImmutableList());
             description = Suppliers.memoize(() -> {
                 String value = expression.toString();
                 if (value.length() > 1000) {
@@ -165,7 +165,10 @@ public final class ClassfileClassTemplateCache<T>
 
         LiteralAnalysis analysis = analyzeLiterals(expression);
         TemplateData data = new TemplateData(superType, expression, extraKey, analysis.literals());
-        if (cache == null || isClassDumpEnabled()) {
+        // IN lowering derives retained sets and switch labels from literal values. Those objects
+        // are compiler bindings rather than caller class data, so compile each such expression
+        // until the template plan can describe derived bindings as well as individual literals.
+        if (cache == null || isClassDumpEnabled() || preOrder(expression).anyMatch(In.class::isInstance)) {
             return compileAndDefine(generator, analysis, data);
         }
 

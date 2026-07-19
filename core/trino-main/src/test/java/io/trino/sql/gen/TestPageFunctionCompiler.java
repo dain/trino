@@ -40,6 +40,7 @@ import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencies;
@@ -55,27 +56,39 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.gen.lambda.UnaryFunctionInterface;
+import io.trino.sql.ir.Array;
+import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
+import io.trino.testing.TestingConnectorSession;
 import io.trino.transaction.TransactionManager;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -87,11 +100,16 @@ import static io.airlift.bytecode.ClassGenerator.classGenerator;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.slice.Slices.allocate;
+import static io.trino.block.BlockAssertions.createBooleansBlock;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.operator.scalar.ApplyFunction.APPLY_FUNCTION;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.ADD;
@@ -112,6 +130,7 @@ import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static io.trino.util.Reflection.field;
 import static io.trino.util.Reflection.methodHandle;
+import static java.lang.invoke.MethodHandles.dropArguments;
 import static java.lang.invoke.MethodHandles.insertArguments;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
@@ -207,6 +226,187 @@ public class TestPageFunctionCompiler
         assertThat(hiddenType.getObjectValue(result, 0)).isEqualTo(42);
         assertThat(hiddenType.getObjectValue(result, 1)).isEqualTo(42);
     }
+
+    @Test
+    public void testPrivateJavaInstanceFactory()
+    {
+        HiddenFunctions hiddenFunctions = createHiddenFunctions();
+        TestingFunctionResolution functionResolution = createFunctionResolution(
+                hiddenFunctions.type(),
+                new HiddenFunction(
+                        "test_hidden_instance_identity",
+                        BIGINT,
+                        hiddenFunctions.instanceIdentity(),
+                        ImmutableList.of(BIGINT),
+                        Optional.of(hiddenFunctions.constructor())));
+        ResolvedFunction identity = functionResolution.resolveFunction("test_hidden_instance_identity", fromTypes(BIGINT));
+        Reference input = new Reference(BIGINT, "$col_0");
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+
+        PageProjection projection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(call(identity, input), layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Page page = createLongBlockPage(1, 2, 3);
+        assertThat(BIGINT.getLong(project(projection, page, SelectedPositions.positionsRange(0, 3)), 1)).isEqualTo(2);
+
+        PageFilter filter = functionResolution.getPageFunctionCompiler()
+                .compileFilter(comparison(GREATER_THAN, call(identity, input), new Constant(BIGINT, 1L)), layout, SQL_STANDARD, Optional.empty())
+                .get();
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(page));
+        assertThat(filter.filter(SESSION, inputPage).size()).isEqualTo(2);
+    }
+
+    @Test
+    public void testNullablePrimitiveLambdaCaptures()
+    {
+        assertNullablePrimitiveLambdaCapture(BIGINT, createLongsBlock(null, 0L, 7L));
+        assertNullablePrimitiveLambdaCapture(io.trino.spi.type.DoubleType.DOUBLE, createDoublesBlock(null, 0.0, 7.5));
+        assertNullablePrimitiveLambdaCapture(BOOLEAN, createBooleansBlock(null, false, true));
+    }
+
+    private void assertNullablePrimitiveLambdaCapture(Type captureType, Block captureBlock)
+    {
+        Symbol capture = new Symbol(captureType, "capture");
+        Symbol element = new Symbol(BIGINT, "element");
+        Bind lambda = new Bind(
+                ImmutableList.of(new Reference(captureType, "$col_0")),
+                new Lambda(ImmutableList.of(capture, element), new IsNull(new Reference(captureType, capture.name()))));
+        ArrayType inputType = new ArrayType(BIGINT);
+        ResolvedFunction transform = FUNCTION_RESOLUTION.resolveFunction(
+                ARRAY_TRANSFORM_NAME,
+                fromTypes(inputType, new FunctionType(ImmutableList.of(BIGINT), BOOLEAN)));
+        Expression expression = call(transform, new Array(BIGINT, ImmutableList.of(new Constant(BIGINT, 1L))), lambda);
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, ImmutableMap.of(new Symbol(captureType, "$col_0"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+
+        Block result = project(projection, new Page(captureBlock), SelectedPositions.positionsRange(0, captureBlock.getPositionCount()));
+        ArrayType resultType = new ArrayType(BOOLEAN);
+        assertThat(resultType.getObjectValue(result, 0)).isEqualTo(ImmutableList.of(true));
+        assertThat(resultType.getObjectValue(result, 1)).isEqualTo(ImmutableList.of(false));
+        assertThat(resultType.getObjectValue(result, 2)).isEqualTo(ImmutableList.of(false));
+    }
+
+    @Test
+    public void testWideBoxedNullableInputReference()
+            throws NoSuchMethodException, IllegalAccessException
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(new WideNullableFunction())
+                .build());
+        ResolvedFunction function = functionResolution.resolveFunction("test_wide_nullable", fromTypes(nCopies(65, BIGINT).toArray(Type[]::new)));
+        ImmutableList.Builder<Expression> arguments = ImmutableList.builderWithExpectedSize(65);
+        arguments.add(new Reference(BIGINT, "$col_0"));
+        arguments.addAll(nCopies(64, new Constant(BIGINT, 1L)));
+        PageProjection projection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(
+                        call(function, arguments.build().toArray(Expression[]::new)),
+                        ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        Block input = createLongsBlock(null, 0L, 7L);
+        Block result = project(projection, new Page(input), SelectedPositions.positionsRange(0, input.getPositionCount()));
+        assertThat(BOOLEAN.getBoolean(result, 0)).isTrue();
+        assertThat(BOOLEAN.getBoolean(result, 1)).isFalse();
+        assertThat(BOOLEAN.getBoolean(result, 2)).isFalse();
+    }
+
+    @Test
+    public void testStatefulCallsInDeferredExpressionsAreBoundBeforeClassDefinition()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(APPLY_FUNCTION)
+                .function(new HiddenFunction(
+                        "test_stateful_identity",
+                        BIGINT,
+                        methodHandle(StatefulIdentity.class, "identity", long.class),
+                        ImmutableList.of(BIGINT),
+                        Optional.of(constructorMethodHandle(StatefulIdentity.class))))
+                .build());
+        ResolvedFunction identity = functionResolution.resolveFunction("test_stateful_identity", fromTypes(BIGINT));
+        Expression statefulCall = call(identity, new Constant(BIGINT, 11L));
+        Symbol letValue = new Symbol(BIGINT, "let_value");
+        Symbol capture = new Symbol(BIGINT, "capture");
+        Symbol input = new Symbol(BIGINT, "input");
+        Symbol matchValue = new Symbol(BIGINT, "match_value");
+        ResolvedFunction apply = functionResolution.resolveFunction("apply", fromTypes(BIGINT, new FunctionType(ImmutableList.of(BIGINT), BIGINT)));
+        ResolvedFunction add = functionResolution.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT));
+
+        Map<String, StatefulExpression> expressions = ImmutableMap.<String, StatefulExpression>builder()
+                .put("is-null", new StatefulExpression(new IsNull(statefulCall), false, 1))
+                .put("in-value", new StatefulExpression(new In(statefulCall, ImmutableList.of(new Constant(BIGINT, 11L))), true, 1))
+                .put("in-test", new StatefulExpression(new In(new Constant(BIGINT, 11L), ImmutableList.of(statefulCall)), true, 1))
+                .put("case-condition", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new IsNull(statefulCall), new Constant(BIGINT, 1L))), new Constant(BIGINT, 2L)), 2L, 1))
+                .put("case-result", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, true), statefulCall)), new Constant(BIGINT, 0L)), 11L, 1))
+                .put("case-default", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, false), new Constant(BIGINT, 0L))), statefulCall), 11L, 1))
+                .put("case-skipped-result", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, false), statefulCall)), new Constant(BIGINT, 7L)), 7L, 0))
+                .put("case-skipped-default", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, true), new Constant(BIGINT, 7L))), statefulCall), 7L, 0))
+                .put("coalesce", new StatefulExpression(new Coalesce(new Constant(BIGINT, null), statefulCall), 11L, 1))
+                .put("coalesce-skipped", new StatefulExpression(new Coalesce(new Constant(BIGINT, 7L), statefulCall), 7L, 0))
+                .put("match-operand", new StatefulExpression(new Match(
+                        statefulCall,
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, true)), new Constant(BIGINT, 1L))),
+                        new Constant(BIGINT, 0L)), 1L, 1))
+                .put("match-result", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, true)), statefulCall)),
+                        new Constant(BIGINT, 0L)), 11L, 1))
+                .put("match-default", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, false)), new Constant(BIGINT, 0L))),
+                        statefulCall), 11L, 1))
+                .put("match-skipped-result", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, false)), statefulCall)),
+                        new Constant(BIGINT, 7L)), 7L, 0))
+                .put("match-skipped-default", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, true)), new Constant(BIGINT, 7L))),
+                        statefulCall), 7L, 0))
+                .put("dereference-row", new StatefulExpression(new FieldReference(new Row(ImmutableList.of(statefulCall), RowType.anonymous(ImmutableList.of(BIGINT))), 0), 11L, 1))
+                .put("array", new StatefulExpression(new Array(BIGINT, ImmutableList.of(statefulCall)), ImmutableList.of(11L), 1))
+                .put("let-value", new StatefulExpression(new Let(letValue, statefulCall, new Reference(BIGINT, letValue.name())), 11L, 1))
+                .put("let-body", new StatefulExpression(new Let(letValue, new Constant(BIGINT, 1L), statefulCall), 11L, 1))
+                .put("function-argument", new StatefulExpression(call(add, statefulCall, new Constant(BIGINT, 1L)), 12L, 1))
+                .put("lambda-capture", new StatefulExpression(call(
+                        apply,
+                        new Constant(BIGINT, 1L),
+                        new Bind(ImmutableList.of(statefulCall), new Lambda(ImmutableList.of(capture, input), new Reference(BIGINT, capture.name())))), 11L, 1))
+                .put("lambda-body", new StatefulExpression(call(
+                        apply,
+                        new Constant(BIGINT, 1L),
+                        new Lambda(ImmutableList.of(input), new Coalesce(new Constant(BIGINT, null), statefulCall))), 11L, 1))
+                .buildOrThrow();
+
+        expressions.forEach((name, expression) -> assertStatefulCallLifecycle(name, functionResolution, expression));
+    }
+
+    private static void assertStatefulCallLifecycle(String name, TestingFunctionResolution functionResolution, StatefulExpression testCase)
+    {
+        StatefulIdentity.reset();
+        Supplier<PageProjection> projectionSupplier = functionResolution.getPageFunctionCompiler()
+                .compileProjection(testCase.expression(), ImmutableMap.of(), SQL_STANDARD, Optional.of(name));
+        assertThat(StatefulIdentity.constructions()).as("%s after compilation", name).isZero();
+        assertThat(StatefulIdentity.invocations()).as("%s after compilation", name).isZero();
+
+        PageProjection projection = projectionSupplier.get();
+        assertThat(StatefulIdentity.constructions()).as("%s after projection-factory construction", name).isZero();
+        assertThat(StatefulIdentity.invocations()).as("%s after projection-factory construction", name).isZero();
+        SourcePage page = projection.getInputChannels().getInputChannels(SourcePage.create(new Page(3)));
+        Block result = projection.project(SESSION, page, SelectedPositions.positionsRange(0, 3));
+        assertThat(result.getPositionCount()).isEqualTo(3);
+        for (int position = 0; position < result.getPositionCount(); position++) {
+            assertThat(testCase.expression().type().getObjectValue(result, position))
+                    .as("%s result at position %s", name, position)
+                    .isEqualTo(testCase.expectedValue());
+        }
+        assertThat(StatefulIdentity.constructions()).as("%s after work-owner construction and row evaluation", name).isEqualTo(1);
+        assertThat(StatefulIdentity.invocations()).as("%s after row evaluation", name).isEqualTo(3 * testCase.invocationsPerRow());
+    }
+
+    private record StatefulExpression(Expression expression, Object expectedValue, int invocationsPerRow) {}
 
     @Test
     public void testTransformWithPrivateJavaType()
@@ -387,7 +587,7 @@ public class TestPageFunctionCompiler
         Class<?> workClass = ((MethodHandle) workFactoryField.get(projection)).type().returnType();
         assertThat(workClass.isHidden()).isTrue();
         // names are stable unless class dumping is enabled; the JVM appends the unique suffix
-        assertThat(workClass.getName()).matches("io\\.trino\\.\\$gen\\.PageProjectionWork/0x[0-9a-f]+");
+        assertThat(workClass.getName()).matches("io\\.trino\\.sql\\.gen\\.GeneratedPageProjectionWork/0x[0-9a-f]+");
 
         Expression filter = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 2L));
         PageFilter pageFilter = compiler.compileFilter(filter, LAYOUT, SQL_STANDARD, Optional.empty()).get();
@@ -533,6 +733,73 @@ public class TestPageFunctionCompiler
         // every evaluation, so a projection over a page builds one lambda and not one per row
         assertThat(workClass.getDeclaredFields())
                 .anyMatch(field -> field.getName().endsWith("_instance"));
+    }
+
+    @Test
+    public void testCaptureFreeLambdaIsReusedPerOwnerAndSession()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(new RecordingLambdaFunction())
+                .build());
+        FunctionType functionType = new FunctionType(ImmutableList.of(BIGINT), BIGINT);
+        ResolvedFunction function = functionResolution.resolveFunction("test_record_lambda", fromTypes(functionType));
+        Expression expression = call(
+                function,
+                new Lambda(ImmutableList.of(new Symbol(BIGINT, "value")), new Reference(BIGINT, "value")));
+        Supplier<PageFilter> filterSupplier = functionResolution.getPageFunctionCompiler()
+                .compileFilter(expression, ImmutableMap.of(), SQL_STANDARD, Optional.empty());
+
+        PageFilter firstOwner = filterSupplier.get();
+        RecordingLambdaFunction.reset();
+        filter(firstOwner, SESSION, new Page(3));
+        Object firstLambda = RecordingLambdaFunction.onlyLambda();
+        filter(firstOwner, SESSION, new Page(2));
+        assertThat(RecordingLambdaFunction.lambdas()).allMatch(lambda -> lambda == firstLambda);
+
+        ConnectorSession otherSession = TestingConnectorSession.builder().build();
+        RecordingLambdaFunction.reset();
+        filter(firstOwner, otherSession, new Page(2));
+        Object otherSessionLambda = RecordingLambdaFunction.onlyLambda();
+        assertThat(otherSessionLambda).isNotSameAs(firstLambda);
+
+        PageFilter secondOwner = filterSupplier.get();
+        RecordingLambdaFunction.reset();
+        filter(secondOwner, SESSION, new Page(2));
+        Object secondOwnerLambda = RecordingLambdaFunction.onlyLambda();
+        assertThat(secondOwnerLambda).isNotSameAs(firstLambda);
+    }
+
+    @Test
+    public void testCapturedLambdaIsCreatedForEachRow()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(new RecordingLambdaFunction())
+                .build());
+        FunctionType functionType = new FunctionType(ImmutableList.of(BIGINT), BIGINT);
+        ResolvedFunction function = functionResolution.resolveFunction("test_record_lambda", fromTypes(functionType));
+        Symbol capture = new Symbol(BIGINT, "capture");
+        Symbol argument = new Symbol(BIGINT, "argument");
+        Expression expression = call(
+                function,
+                new Bind(
+                        ImmutableList.of(new Reference(BIGINT, "$col_0")),
+                        new Lambda(ImmutableList.of(capture, argument), new Reference(BIGINT, capture.name()))));
+        PageFilter filter = functionResolution.getPageFunctionCompiler()
+                .compileFilter(expression, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+
+        RecordingLambdaFunction.reset();
+        filter(filter, SESSION, new Page(createLongsBlock(1L, 2L, 3L)));
+        assertThat(RecordingLambdaFunction.lambdas())
+                .hasSize(3)
+                .doesNotHaveDuplicates();
+        assertThat(RecordingLambdaFunction.results()).containsExactly(1L, 2L, 3L);
+    }
+
+    private static void filter(PageFilter filter, ConnectorSession session, Page page)
+    {
+        SourcePage input = filter.getInputChannels().getInputChannels(SourcePage.create(page));
+        assertThat(filter.filter(session, input).size()).isEqualTo(page.getPositionCount());
     }
 
     @Test
@@ -834,6 +1101,11 @@ public class TestPageFunctionCompiler
         identity.getBody()
                 .append(identityValue.ret());
 
+        Parameter longValue = arg("value", long.class);
+        MethodDefinition instanceIdentity = classDefinition.declareMethod(a(PUBLIC), "instanceIdentity", type(long.class), longValue);
+        instanceIdentity.getBody()
+                .append(longValue.ret());
+
         // defined in a separate class loader so the tests exercise the per accessed class
         // lookup anchors for types the engine loader cannot see
         Class<?> hiddenClass = classGenerator(new DynamicClassLoader(TestPageFunctionCompiler.class.getClassLoader()))
@@ -841,28 +1113,173 @@ public class TestPageFunctionCompiler
         return new HiddenFunctions(
                 new HiddenType(hiddenClass),
                 insertArguments(constructorMethodHandle(hiddenClass, int.class), 0, 42),
-                methodHandle(hiddenClass, "identity", hiddenClass));
+                methodHandle(hiddenClass, "identity", hiddenClass),
+                methodHandle(hiddenClass, "instanceIdentity", long.class));
     }
 
-    private record HiddenFunctions(Type type, MethodHandle constructor, MethodHandle identity) {}
+    private record HiddenFunctions(Type type, MethodHandle constructor, MethodHandle identity, MethodHandle instanceIdentity) {}
+
+    public static final class StatefulIdentity
+    {
+        private static final AtomicInteger CONSTRUCTIONS = new AtomicInteger();
+        private static final AtomicInteger INVOCATIONS = new AtomicInteger();
+
+        public StatefulIdentity()
+        {
+            CONSTRUCTIONS.incrementAndGet();
+        }
+
+        public long identity(long value)
+        {
+            INVOCATIONS.incrementAndGet();
+            return value;
+        }
+
+        public static int constructions()
+        {
+            return CONSTRUCTIONS.get();
+        }
+
+        public static int invocations()
+        {
+            return INVOCATIONS.get();
+        }
+
+        public static void reset()
+        {
+            CONSTRUCTIONS.set(0);
+            INVOCATIONS.set(0);
+        }
+    }
+
+    public static final class WideNullableFunction
+            extends SqlScalarFunction
+    {
+        private static final List<Type> ARGUMENT_TYPES = nCopies(65, BIGINT);
+
+        private WideNullableFunction()
+        {
+            super(FunctionMetadata.scalarBuilder("test_wide_nullable")
+                    .signature(wideSignature())
+                    .argumentNullability(nCopies(65, true))
+                    .hidden()
+                    .description("test wide boxed-nullable arguments")
+                    .build());
+        }
+
+        private static Signature wideSignature()
+        {
+            Signature.Builder signature = Signature.builder().returnType(BOOLEAN);
+            ARGUMENT_TYPES.forEach(signature::argumentType);
+            return signature.build();
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            MethodHandle methodHandle = dropArguments(
+                    methodHandle(WideNullableFunction.class, "isNull", Long.class),
+                    1,
+                    nCopies(64, Long.class));
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    nCopies(65, BOXED_NULLABLE),
+                    methodHandle);
+        }
+
+        public static boolean isNull(Long value)
+        {
+            return value == null;
+        }
+    }
+
+    public static final class RecordingLambdaFunction
+            extends SqlScalarFunction
+    {
+        private static final ThreadLocal<List<Object>> LAMBDAS = ThreadLocal.withInitial(ArrayList::new);
+        private static final ThreadLocal<List<Long>> RESULTS = ThreadLocal.withInitial(ArrayList::new);
+
+        private RecordingLambdaFunction()
+        {
+            super(FunctionMetadata.scalarBuilder("test_record_lambda")
+                    .signature(Signature.builder()
+                            .returnType(BOOLEAN)
+                            .argumentType(new FunctionType(ImmutableList.of(BIGINT), BIGINT))
+                            .build())
+                    .hidden()
+                    .description("record generated lambda identities")
+                    .build());
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    ImmutableList.of(FUNCTION),
+                    ImmutableList.of(UnaryFunctionInterface.class),
+                    methodHandle(RecordingLambdaFunction.class, "record", ConnectorSession.class, UnaryFunctionInterface.class),
+                    Optional.empty());
+        }
+
+        public static boolean record(ConnectorSession session, UnaryFunctionInterface lambda)
+        {
+            LAMBDAS.get().add(lambda);
+            RESULTS.get().add((Long) lambda.apply(0L));
+            return true;
+        }
+
+        public static List<Object> lambdas()
+        {
+            return ImmutableList.copyOf(LAMBDAS.get());
+        }
+
+        public static Object onlyLambda()
+        {
+            assertThat(LAMBDAS.get()).isNotEmpty();
+            Object lambda = LAMBDAS.get().getFirst();
+            assertThat(LAMBDAS.get()).allMatch(value -> value == lambda);
+            return lambda;
+        }
+
+        public static List<Long> results()
+        {
+            return ImmutableList.copyOf(RESULTS.get());
+        }
+
+        public static void reset()
+        {
+            LAMBDAS.get().clear();
+            RESULTS.get().clear();
+        }
+    }
 
     private static final class HiddenFunction
             extends SqlScalarFunction
     {
         private final MethodHandle methodHandle;
         private final List<InvocationArgumentConvention> argumentConventions;
+        private final Optional<MethodHandle> instanceFactory;
 
         private HiddenFunction(String name, Type returnType, MethodHandle methodHandle, List<Type> argumentTypes)
+        {
+            this(name, returnType, methodHandle, argumentTypes, Optional.empty());
+        }
+
+        private HiddenFunction(String name, Type returnType, MethodHandle methodHandle, List<Type> argumentTypes, Optional<MethodHandle> instanceFactory)
         {
             super(functionMetadata(name, returnType, argumentTypes));
             this.methodHandle = requireNonNull(methodHandle, "methodHandle is null");
             this.argumentConventions = nCopies(argumentTypes.size(), NEVER_NULL);
+            this.instanceFactory = requireNonNull(instanceFactory, "instanceFactory is null");
         }
 
         @Override
         public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
         {
-            return new ChoicesSpecializedSqlScalarFunction(boundSignature, FAIL_ON_NULL, argumentConventions, methodHandle);
+            return new ChoicesSpecializedSqlScalarFunction(boundSignature, FAIL_ON_NULL, argumentConventions, methodHandle, instanceFactory);
         }
 
         private static FunctionMetadata functionMetadata(String name, Type returnType, List<Type> argumentTypes)

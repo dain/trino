@@ -21,6 +21,7 @@ import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.connector.SourcePage;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
@@ -37,15 +38,18 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.operator.scalar.ApplyFunction.APPLY_FUNCTION;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 
 @State(Scope.Thread)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
@@ -55,7 +59,9 @@ import static io.trino.testing.TestingConnectorSession.SESSION;
 @Measurement(iterations = 10)
 public class BenchmarkPageFunctionCompiler
 {
-    @Param({"simple", "wide64", "capture16"})
+    private static final String[] SHAPES = {"simple", "wide64", "capture16", "logical512Early", "logical512Late", "logical512Null"};
+
+    @Param({"simple", "wide64", "capture16", "logical512Early", "logical512Late", "logical512Null"})
     private String shape;
 
     private TestingFunctionResolution functions;
@@ -76,15 +82,21 @@ public class BenchmarkPageFunctionCompiler
             case "simple" -> ExpressionGenerationTestUtils.wideFilter(1);
             case "wide64" -> ExpressionGenerationTestUtils.wideFilter(64);
             case "capture16" -> ExpressionGenerationTestUtils.capturedLambda(functions, 16);
+            case "logical512Early", "logical512Late", "logical512Null" -> ExpressionGenerationTestUtils.wideFilter(512);
             default -> throw new IllegalArgumentException(shape);
         };
-        sourcePage = SourcePage.create(new Page(createLongSequenceBlock(0, 32)));
+        sourcePage = SourcePage.create(new Page(switch (shape) {
+            case "logical512Early" -> repeatedLongBlock(0L);
+            case "logical512Late" -> repeatedLongBlock(511L);
+            case "logical512Null" -> repeatedLongBlock(null);
+            default -> createLongSequenceBlock(0, 32);
+        }));
         if (shape.equals("capture16")) {
-            projectionSupplier = functions.getPageFunctionCompiler().compileProjection(expression, layout, Optional.empty());
+            projectionSupplier = functions.getPageFunctionCompiler().compileProjection(expression, layout, SQL_STANDARD, Optional.empty());
             projection = projectionSupplier.get();
         }
         else {
-            filterSupplier = functions.getPageFunctionCompiler().compileFilter(expression, layout, Optional.empty());
+            filterSupplier = functions.getPageFunctionCompiler().compileFilter(expression, layout, SQL_STANDARD, Optional.empty());
             filter = filterSupplier.get();
         }
     }
@@ -94,9 +106,9 @@ public class BenchmarkPageFunctionCompiler
     {
         PageFunctionCompiler compiler = functions.getPageFunctionCompiler();
         if (shape.equals("capture16")) {
-            return compiler.compileProjection(expression, layout, Optional.empty());
+            return compiler.compileProjection(expression, layout, SQL_STANDARD, Optional.empty());
         }
-        return compiler.compileFilter(expression, layout, Optional.empty());
+        return compiler.compileFilter(expression, layout, SQL_STANDARD, Optional.empty());
     }
 
     @Benchmark
@@ -109,7 +121,7 @@ public class BenchmarkPageFunctionCompiler
     }
 
     @Benchmark
-    public Object constructAndFirstExecution()
+    public Object constructAndExecution()
     {
         if (shape.equals("capture16")) {
             PageProjection newProjection = projectionSupplier.get();
@@ -135,14 +147,21 @@ public class BenchmarkPageFunctionCompiler
     @Test
     void testBenchmark()
     {
-        for (String shape : new String[] {"simple", "wide64", "capture16"}) {
+        for (String shape : SHAPES) {
             this.shape = shape;
             setup();
             generateDefine();
             construct();
-            constructAndFirstExecution();
+            constructAndExecution();
             execution();
         }
+    }
+
+    private static Block repeatedLongBlock(Long value)
+    {
+        Long[] values = new Long[32];
+        Arrays.fill(values, value);
+        return createLongsBlock(values);
     }
 
     public static void main(String[] args)
