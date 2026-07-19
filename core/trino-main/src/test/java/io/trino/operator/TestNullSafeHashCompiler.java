@@ -33,8 +33,8 @@ class TestNullSafeHashCompiler
     {
         NullSafeHash hash = NullSafeHashCompiler.compileNullSafeHash(BIGINT, typeOperators);
 
-        assertThat(hash.getClass().getPackageName()).isEqualTo("io.trino.$gen");
-        assertThat(hash.getClass().isHidden()).isFalse();
+        assertThat(hash.getClass().getPackageName()).isEqualTo(NullSafeHashCompiler.class.getPackageName());
+        assertThat(hash.getClass().isHidden()).isTrue();
         assertThat(hash).isInstanceOf(NullSafeHash.class);
     }
 
