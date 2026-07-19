@@ -16,17 +16,16 @@ package io.trino.operator.scalar;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Primitives;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.control.TryCatch;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.TryCatch;
+import io.airlift.classfile.Variable;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.ErrorCodeSupplier;
@@ -43,29 +42,24 @@ import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.Signature;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.CallSiteBinder;
-import io.trino.sql.gen.SqlTypeBytecodeExpression;
 import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.Optional;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantString;
-import static io.airlift.bytecode.expression.BytecodeExpressions.equal;
-import static io.airlift.bytecode.expression.BytecodeExpressions.getStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
+import static io.airlift.classfile.BytecodeExpressions.constantString;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -73,16 +67,21 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.type.TypeTemplates.functionType;
 import static io.trino.spi.type.TypeTemplates.mapType;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
+import static io.trino.sql.gen.ClassfileExpressionUtils.accessibleType;
+import static io.trino.sql.gen.ClassfileExpressionUtils.readValue;
+import static io.trino.sql.gen.ClassfileExpressionUtils.writeValue;
 import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 import static io.trino.type.UnknownType.UNKNOWN;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Reflection.methodHandle;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 
 public final class MapTransformValuesFunction
         extends SqlScalarFunction
 {
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
     public static final MapTransformValuesFunction MAP_TRANSFORM_VALUES_FUNCTION = new MapTransformValuesFunction();
     private static final MethodHandle STATE_FACTORY = methodHandle(MapTransformKeysFunction.class, "createState", MapType.class);
 
@@ -109,7 +108,6 @@ public final class MapTransformValuesFunction
         MapType outputMapType = (MapType) boundSignature.getReturnType();
         Type keyType = outputMapType.getKeyType();
         Type outputValueType = outputMapType.getValueType();
-
         return new ChoicesSpecializedSqlScalarFunction(
                 boundSignature,
                 FAIL_ON_NULL,
@@ -127,141 +125,96 @@ public final class MapTransformValuesFunction
 
     private static MethodHandle generateTransform(Type keyType, Type valueType, Type transformedValueType)
     {
-        CallSiteBinder binder = new CallSiteBinder();
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("MapTransformValue"),
-                type(Object.class));
-        definition.declareDefaultConstructor(a(PRIVATE));
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(MapTransformValuesFunction.class.getPackageName() + ".MapTransformValue"))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PRIVATE);
+        MethodDefinition transformMap = generateTransformInner(definition, keyType, valueType, transformedValueType);
 
-        MethodDefinition transformMap = generateTransformInner(definition, binder, keyType, valueType, transformedValueType);
-
-        // define transform method
         Parameter state = arg("state", Object.class);
         Parameter map = arg("map", SqlMap.class);
         Parameter function = arg("function", BinaryFunctionInterface.class);
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "transform",
-                type(SqlMap.class),
-                ImmutableList.of(state, map, function));
-
-        BytecodeBlock body = method.getBody();
-        Scope scope = method.getScope();
-
-        Variable mapValueBuilder = scope.declareVariable(BufferedMapValueBuilder.class, "mapValueBuilder");
-        body.append(mapValueBuilder.set(state.cast(BufferedMapValueBuilder.class)));
-
+        MethodDefinition method = definition.method("transform", SqlMap.class, state, map, function)
+                .access(PUBLIC, STATIC);
+        CodeBlock.Builder body = method.body();
+        Variable mapValueBuilder = body.declare("mapValueBuilder", state.cast(BufferedMapValueBuilder.class));
         BytecodeExpression mapEntryBuilder = generateMetafactory(MapValueBuilder.class, transformMap, ImmutableList.of(map, function));
-        body.append(mapValueBuilder.invoke("build", SqlMap.class, map.invoke("getSize", int.class), mapEntryBuilder).ret());
+        body.ret(mapValueBuilder.invoke("build", SqlMap.class, map.invoke("getSize", int.class), mapEntryBuilder));
 
-        Class<?> generatedClass = defineHiddenClass(definition, Object.class, binder.getClassData());
-        return methodHandle(generatedClass, "transform", Object.class, SqlMap.class, BinaryFunctionInterface.class);
+        MethodHandles.Lookup generatedLookup = HIDDEN_CLASS_DEFINER.defineClass(definition.build());
+        try {
+            return generatedLookup.findStatic(generatedLookup.lookupClass(), "transform", MethodType.methodType(SqlMap.class, Object.class, SqlMap.class, BinaryFunctionInterface.class));
+        }
+        catch (ReflectiveOperationException e) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
+        }
     }
 
-    private static MethodDefinition generateTransformInner(ClassDefinition definition, CallSiteBinder binder, Type keyType, Type valueType, Type transformedValueType)
+    private static MethodDefinition generateTransformInner(ClassDefinition definition, Type keyType, Type valueType, Type transformedValueType)
     {
         Parameter map = arg("map", SqlMap.class);
         Parameter function = arg("function", BinaryFunctionInterface.class);
         Parameter keyBuilder = arg("keyBuilder", BlockBuilder.class);
         Parameter valueBuilder = arg("valueBuilder", BlockBuilder.class);
-        MethodDefinition method = definition.declareMethod(
-                a(PRIVATE, STATIC),
-                "transform",
-                type(void.class),
-                ImmutableList.of(map, function, keyBuilder, valueBuilder));
+        MethodDefinition method = definition.method("transform", void.class, map, function, keyBuilder, valueBuilder)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
 
-        BytecodeBlock body = method.getBody();
-        Scope scope = method.getScope();
+        Class<?> keyJavaType = accessibleType(Primitives.wrap(keyType.getJavaType()));
+        Class<?> valueJavaType = accessibleType(Primitives.wrap(valueType.getJavaType()));
+        Class<?> transformedValueJavaType = accessibleType(Primitives.wrap(transformedValueType.getJavaType()));
+        Variable size = body.declare("size", map.invoke("getSize", int.class));
+        Variable rawOffset = body.declare("rawOffset", map.invoke("getRawOffset", int.class));
+        Variable rawKeyBlock = body.declare("rawKeyBlock", map.invoke("getRawKeyBlock", Block.class));
+        Variable rawValueBlock = body.declare("rawValueBlock", map.invoke("getRawValueBlock", Block.class));
+        Variable index = body.declare(int.class, "index");
+        Variable keyElement = body.declare(keyJavaType, "keyElement");
+        Variable valueElement = body.declare(valueJavaType, "valueElement");
+        Variable transformedValueElement = body.declare(transformedValueJavaType, "transformedValueElement");
 
-        Class<?> keyJavaType = binder.getAccessibleType(Primitives.wrap(keyType.getJavaType()));
-        Class<?> valueJavaType = binder.getAccessibleType(Primitives.wrap(valueType.getJavaType()));
-        Class<?> transformedValueJavaType = binder.getAccessibleType(Primitives.wrap(transformedValueType.getJavaType()));
+        CodeBlock throwNullKeyException = block(newInstance(
+                TrinoException.class,
+                boundConstant(INVALID_FUNCTION_ARGUMENT, ErrorCodeSupplier.class),
+                constantString("map key cannot be null")).throwObject());
+        CodeBlock loadKeyElement = keyType.equals(UNKNOWN)
+                ? block(keyElement.set(constantNull(keyJavaType)), throwNullKeyException)
+                : block(keyElement.set(readValue(keyType, rawKeyBlock, index.add(rawOffset)).cast(keyJavaType)));
+        CodeBlock loadValueElement = valueType.equals(UNKNOWN)
+                ? block(valueElement.set(constantNull(valueJavaType)))
+                : block(IfStatement.builder()
+                        .condition(rawValueBlock.invoke("isNull", boolean.class, index.add(rawOffset)))
+                        .then(block(valueElement.set(constantNull(valueJavaType))))
+                        .otherwise(block(valueElement.set(readValue(valueType, rawValueBlock, index.add(rawOffset)).cast(valueJavaType))))
+                        .build());
+        CodeBlock writeTransformedValueElement = transformedValueType.equals(UNKNOWN)
+                ? block(valueBuilder.invoke("appendNull", BlockBuilder.class))
+                : block(IfStatement.builder()
+                        .condition(transformedValueElement.isNull())
+                        .then(block(valueBuilder.invoke("appendNull", BlockBuilder.class)))
+                        .otherwise(block(writeValue(transformedValueType, valueBuilder, transformedValueElement)))
+                        .build());
 
-        Variable size = scope.declareVariable("size", body, map.invoke("getSize", int.class));
-        Variable rawOffset = scope.declareVariable("rawOffset", body, map.invoke("getRawOffset", int.class));
-        Variable rawKeyBlock = scope.declareVariable("rawKeyBlock", body, map.invoke("getRawKeyBlock", Block.class));
-        Variable rawValueBlock = scope.declareVariable("rawValueBlock", body, map.invoke("getRawValueBlock", Block.class));
-
-        Variable index = scope.declareVariable(int.class, "index");
-        Variable keyElement = scope.declareVariable(keyJavaType, "keyElement");
-        Variable valueElement = scope.declareVariable(valueJavaType, "valueElement");
-        Variable transformedValueElement = scope.declareVariable(transformedValueJavaType, "transformedValueElement");
-
-        // throw null key exception block
-        BytecodeNode throwNullKeyException = new BytecodeBlock()
-                .append(newInstance(
-                        TrinoException.class,
-                        getStatic(INVALID_FUNCTION_ARGUMENT.getDeclaringClass(), "INVALID_FUNCTION_ARGUMENT").cast(ErrorCodeSupplier.class),
-                        constantString("map key cannot be null")))
-                .throwObject();
-
-        SqlTypeBytecodeExpression keySqlType = constantType(binder, keyType);
-        BytecodeNode loadKeyElement;
-        if (!keyType.equals(UNKNOWN)) {
-            loadKeyElement = keyElement.set(keySqlType.getValue(rawKeyBlock, add(index, rawOffset)).cast(keyJavaType));
-        }
-        else {
-            // make sure invokeExact will not take uninitialized keys during compile time,
-            // but if we reach this point during runtime, it is an exception
-            // also close the block builder before throwing as we may be in a TRY() call
-            // so that subsequent calls do not find it in an inconsistent state
-            loadKeyElement = new BytecodeBlock()
-                    .append(keyElement.set(constantNull(keyJavaType)))
-                    .append(throwNullKeyException);
-        }
-
-        SqlTypeBytecodeExpression valueSqlType = constantType(binder, valueType);
-        BytecodeNode loadValueElement;
-        if (!valueType.equals(UNKNOWN)) {
-            loadValueElement = new IfStatement()
-                    .condition(rawValueBlock.invoke("isNull", boolean.class, add(index, rawOffset)))
-                    .ifTrue(valueElement.set(constantNull(valueJavaType)))
-                    .ifFalse(valueElement.set(valueSqlType.getValue(rawValueBlock, add(index, rawOffset)).cast(valueJavaType)));
-        }
-        else {
-            loadValueElement = valueElement.set(constantNull(valueJavaType));
-        }
-
-        BytecodeNode writeTransformedValueElement;
-        if (!transformedValueType.equals(UNKNOWN)) {
-            writeTransformedValueElement = new IfStatement()
-                    .condition(equal(transformedValueElement, constantNull(transformedValueJavaType)))
-                    .ifTrue(valueBuilder.invoke("appendNull", BlockBuilder.class).pop())
-                    .ifFalse(constantType(binder, transformedValueType).writeValue(valueBuilder, transformedValueElement.cast(transformedValueJavaType)));
-        }
-        else {
-            writeTransformedValueElement = valueBuilder.invoke("appendNull", BlockBuilder.class).pop();
-        }
-
-        Variable transformationException = scope.declareVariable(Throwable.class, "transformationException");
-        body.append(new ForLoop()
+        body.append(ForLoop.builder()
                 .initialize(index.set(constantInt(0)))
-                .condition(lessThan(index, size))
+                .condition(index.lessThan(size))
                 .update(index.increment())
-                .body(new BytecodeBlock()
+                .body(blockBuilder()
                         .append(loadKeyElement)
                         .append(loadValueElement)
-                        .append(
-                                new TryCatch(
-                                        "Close builder before throwing to avoid subsequent calls finding it in an inconsistent state if we are in a TRY() call.",
-                                        transformedValueElement.set(function.invoke("apply", Object.class, keyElement.cast(Object.class), valueElement.cast(Object.class))
-                                                .cast(transformedValueJavaType)),
-                                        ImmutableList.of(
-                                                new TryCatch.CatchBlock(
-                                                        new BytecodeBlock()
-                                                                .putVariable(transformationException)
-                                                                .append(invokeStatic(Throwables.class, "throwIfUnchecked", void.class, transformationException))
-                                                                .append(newInstance(RuntimeException.class, transformationException))
-                                                                .throwObject(),
-                                                        ImmutableList.of(type(Throwable.class))))))
+                        .append(TryCatch.builder()
+                                .description("Close builder before throwing to avoid subsequent calls finding it in an inconsistent state if we are in a TRY() call.")
+                                .tryBlock(transformedValueElement.set(function.invoke("apply", Object.class, keyElement.cast(Object.class), valueElement.cast(Object.class)).cast(transformedValueJavaType)))
+                                .catching(Throwable.class, "transformationException", (catchBody, exception) -> catchBody
+                                        .append(invokeStatic(Throwables.class, "throwIfUnchecked", void.class, exception))
+                                        .append(newInstance(RuntimeException.class, exception).throwObject()))
+                                .build())
                         .append(keyBuilder.invoke(
                                 "append",
                                 void.class,
                                 rawKeyBlock.invoke("getUnderlyingValueBlock", ValueBlock.class),
-                                rawKeyBlock.invoke("getUnderlyingValuePosition", int.class, add(index, rawOffset))))
-                        .append(writeTransformedValueElement)));
-
+                                rawKeyBlock.invoke("getUnderlyingValuePosition", int.class, index.add(rawOffset))))
+                        .append(writeTransformedValueElement)
+                        .build())
+                .build());
         body.ret();
         return method;
     }

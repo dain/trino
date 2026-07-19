@@ -13,19 +13,14 @@
  */
 package io.trino.sql.gen;
 
-import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.Access;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.ParameterizedType;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import org.objectweb.asm.Handle;
-import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.MethodDefinition;
 
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.DynamicCallSiteDesc;
+import java.lang.constant.MethodHandleDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.LambdaMetafactory;
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -34,107 +29,78 @@ import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeDynamic;
-import static io.trino.sql.gen.LambdaCapture.LAMBDA_CAPTURE_METHOD;
-import static org.objectweb.asm.Type.getMethodType;
-import static org.objectweb.asm.Type.getType;
+import static io.airlift.classfile.BytecodeExpressions.invokeDynamic;
+import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.airlift.classfile.DescriptorUtils.methodType;
+import static java.lang.constant.ConstantDescs.CD_CallSite;
+import static java.lang.constant.ConstantDescs.CD_MethodHandle;
+import static java.lang.constant.ConstantDescs.CD_MethodHandles_Lookup;
+import static java.lang.constant.ConstantDescs.CD_MethodType;
+import static java.lang.constant.ConstantDescs.CD_String;
 
 public final class LambdaMetafactoryGenerator
 {
-    private static final Method METAFACTORY;
-
-    static {
-        try {
-            METAFACTORY = LambdaMetafactory.class.getMethod("metafactory", MethodHandles.Lookup.class, String.class, MethodType.class, MethodType.class, MethodHandle.class, MethodType.class);
-        }
-        catch (NoSuchMethodException e) {
-            throw new AssertionError(e);
-        }
-    }
-
     private LambdaMetafactoryGenerator() {}
 
     public static <T> BytecodeExpression generateMetafactory(Class<T> interfaceType, MethodDefinition targetMethod, List<BytecodeExpression> additionalArguments)
     {
         Method interfaceMethod = getSingleAbstractMethod(interfaceType);
 
-        // verify target method has signature of additionalArguments + interfaceMethod
-        List<ParameterizedType> expectedTypes = new ArrayList<>();
-        if (targetMethod.getAccess().contains(Access.STATIC)) {
-            additionalArguments.forEach(argument -> expectedTypes.add(argument.getType()));
+        List<java.lang.constant.ClassDesc> expectedTypes = new ArrayList<>();
+        if (targetMethod.isStatic()) {
+            additionalArguments.forEach(argument -> expectedTypes.add(argument.type()));
         }
         else {
-            checkArgument(!additionalArguments.isEmpty() && additionalArguments.get(0).getType().equals(targetMethod.getDeclaringClass().getType()),
+            checkArgument(!additionalArguments.isEmpty() && additionalArguments.getFirst().type().equals(targetMethod.declaringType()),
                     "Expected first additional argument to be 'this' for non-static method");
-            additionalArguments
-                    .subList(1, additionalArguments.size())
-                    .forEach(argument -> expectedTypes.add(argument.getType()));
+            additionalArguments.subList(1, additionalArguments.size()).forEach(argument -> expectedTypes.add(argument.type()));
         }
-        Arrays.stream(interfaceMethod.getParameterTypes()).forEach(type -> expectedTypes.add(type(type)));
-        checkArgument(expectedTypes.equals(targetMethod.getParameterTypes()),
+        Arrays.stream(interfaceMethod.getParameterTypes()).map(io.airlift.classfile.DescriptorUtils::classDesc).forEach(expectedTypes::add);
+        checkArgument(expectedTypes.equals(targetMethod.methodType().parameterList()),
                 "Expected target method to have parameter types %s, but has %s",
                 expectedTypes,
-                targetMethod.getParameterTypes());
+                targetMethod.methodType().parameterList());
 
-        Type interfaceMethodType = toMethodType(interfaceMethod);
-
-        if (!targetMethod.getAccess().contains(Access.STATIC)) {
-            // LambdaMetafactory cannot reference an instance method of a hidden class from
-            // the proxy it spins, so instance targets link through LambdaCapture, which
-            // generates the proxy itself. The receiver is passed as Object because the
-            // invoked type cannot name the hidden class either.
-            List<BytecodeExpression> arguments = new ArrayList<>();
-            arguments.add(additionalArguments.get(0).cast(Object.class));
-            arguments.addAll(additionalArguments.subList(1, additionalArguments.size()));
-            return invokeDynamic(
-                    LAMBDA_CAPTURE_METHOD,
-                    ImmutableList.of(
-                            interfaceMethodType,
-                            targetMethod.getName(),
-                            getMethodType(targetMethod.getMethodDescriptor()),
-                            interfaceMethodType),
-                    interfaceMethod.getName(),
-                    type(interfaceType),
-                    arguments);
-        }
-
-        // the metafactory supports static implementation methods of hidden classes directly:
-        // it passes the implementation to the proxy as class data instead of naming the class
-        return invokeDynamic(
-                METAFACTORY,
-                ImmutableList.of(
-                        interfaceMethodType,
-                        new Handle(
-                                Opcodes.H_INVOKESTATIC,
-                                targetMethod.getDeclaringClass().getName(),
-                                targetMethod.getName(),
-                                targetMethod.getMethodDescriptor(),
-                                false),
-                        interfaceMethodType),
+        MethodTypeDesc interfaceMethodType = methodType(interfaceMethod);
+        MethodHandleDesc targetHandle = MethodHandleDesc.ofMethod(
+                targetMethod.isStatic() ? DirectMethodHandleDesc.Kind.STATIC : DirectMethodHandleDesc.Kind.VIRTUAL,
+                targetMethod.declaringType(),
+                targetMethod.name(),
+                targetMethod.methodType());
+        MethodTypeDesc bootstrapType = MethodTypeDesc.of(
+                CD_CallSite,
+                CD_MethodHandles_Lookup,
+                CD_String,
+                CD_MethodType,
+                CD_MethodType,
+                CD_MethodHandle,
+                CD_MethodType);
+        DirectMethodHandleDesc bootstrap = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                classDesc(LambdaMetafactory.class),
+                "metafactory",
+                bootstrapType);
+        DynamicCallSiteDesc callSite = DynamicCallSiteDesc.of(
+                bootstrap,
                 "build",
-                type(interfaceType),
-                additionalArguments);
-    }
-
-    private static Type toMethodType(Method interfaceMethod)
-    {
-        return getMethodType(
-                getType(interfaceMethod.getReturnType()),
-                Arrays.stream(interfaceMethod.getParameterTypes()).map(Type::getType).toArray(Type[]::new));
+                MethodTypeDesc.of(classDesc(interfaceType), additionalArguments.stream().map(BytecodeExpression::type).toList()),
+                interfaceMethodType,
+                targetHandle,
+                interfaceMethodType);
+        return invokeDynamic(callSite, additionalArguments.toArray(BytecodeExpression[]::new));
     }
 
     private static <T> Method getSingleAbstractMethod(Class<T> interfaceType)
     {
         List<Method> interfaceMethods = Arrays.stream(interfaceType.getMethods())
-                .filter(m -> Modifier.isAbstract(m.getModifiers()))
-                .filter(m -> Modifier.isPublic(m.getModifiers()))
+                .filter(method -> Modifier.isAbstract(method.getModifiers()))
+                .filter(method -> Modifier.isPublic(method.getModifiers()))
                 .filter(LambdaMetafactoryGenerator::notJavaObjectMethod)
                 .collect(toImmutableList());
         if (interfaceMethods.size() != 1) {
-            throw new IllegalArgumentException(interfaceType.getSimpleName() + "  does not have a single abstract method");
+            throw new IllegalArgumentException(interfaceType.getSimpleName() + " does not have a single abstract method");
         }
-        return interfaceMethods.get(0);
+        return interfaceMethods.getFirst();
     }
 
     private static boolean notJavaObjectMethod(Method method)

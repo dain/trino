@@ -41,8 +41,8 @@ class TestCollectionLambdaGeneration
     {
         for (Family family : Family.values()) {
             GeneratedFunction generated = atStage("GENERATE_DEFINE family=" + family, () -> generate(family, 8));
-            assertThat(generated.generatedClass().isHidden()).as("legacy generated identity for %s", family).isFalse();
-            assertThat(generated.generatedClass().getName()).startsWith("io.trino.$gen.");
+            assertThat(generated.generatedClass().isHidden()).as("generated identity for %s", family).isTrue();
+            assertThat(generated.generatedClass().getPackageName()).isEqualTo(ArrayTransformFunction.class.getPackageName());
 
             Object state = atStage("CONSTRUCT family=" + family, generated::newState);
             Object result = atStage("FIRST_EXECUTION family=" + family, () -> generated.execute(state, generated.identityFunction()));

@@ -88,12 +88,12 @@ public final class ClassfileExpressionUtils
         return boundConstant(value, accessibleType);
     }
 
-    static BytecodeExpression sqlType(Type type)
+    public static BytecodeExpression sqlType(Type type)
     {
         return boundConstant(type, Type.class);
     }
 
-    static BytecodeExpression readValue(Type type, BytecodeExpression block, BytecodeExpression position)
+    public static BytecodeExpression readValue(Type type, BytecodeExpression block, BytecodeExpression position)
     {
         Class<?> javaType = type.getJavaType();
         BytecodeExpression sqlType = sqlType(type);
@@ -112,7 +112,7 @@ public final class ClassfileExpressionUtils
         return sqlType.invoke("getObject", Object.class, block.cast(Block.class), position).cast(accessibleType(javaType));
     }
 
-    static BytecodeExpression writeValue(Type type, BytecodeExpression blockBuilder, BytecodeExpression value)
+    public static BytecodeExpression writeValue(Type type, BytecodeExpression blockBuilder, BytecodeExpression value)
     {
         Class<?> javaType = type.getJavaType();
         BytecodeExpression sqlType = sqlType(type);
