@@ -16,6 +16,7 @@ package io.trino.sql.gen;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.UncheckedExecutionException;
+import io.airlift.classfile.CompiledUnit;
 import io.airlift.units.Duration;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.ResolvedFunction;
@@ -30,20 +31,22 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.type.StandardTypes;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.TestingConnectorSession;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -51,6 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.LAYOUT;
 import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.addresses;
@@ -62,13 +66,13 @@ import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertThatTrinoException;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
-import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 public class TestJoinFilterFunctionCompiler
 {
@@ -254,8 +258,13 @@ public class TestJoinFilterFunctionCompiler
         ResolvedFunction instanceEquals = TEST_FUNCTIONS.resolveFunction("join_filter_instance_equals", fromTypes(BIGINT));
         Expression expression = new Logical(AND, ImmutableList.of(
                 call(isUser),
-                call(instanceEquals, new Reference(BIGINT, "left_col"))));
+                new Case(
+                        ImmutableList.of(new WhenClause(
+                                new Constant(BOOLEAN, true),
+                                call(instanceEquals, new Reference(BIGINT, "left_col")))),
+                        new Constant(BOOLEAN, false))));
         JoinFilterFunctionFactory factory = compiler(TEST_FUNCTIONS).compileJoinFilterFunction(expression, LAYOUT, 1, SQL_STANDARD);
+        assertThat(InstanceFunction.CONSTRUCTIONS).hasValue(0);
 
         JoinFilterFunction userFilter = factory.create(SESSION, addresses(1), List.of(page(42L)));
         assertThat(InstanceFunction.CONSTRUCTIONS).hasValue(1);
@@ -304,8 +313,8 @@ public class TestJoinFilterFunctionCompiler
         JoinFilterFunctionFactory factory = compiler(FUNCTION_RESOLUTION).compileJoinFilterFunction(JOIN_FILTER, LAYOUT, 1, SQL_STANDARD);
         GeneratedTopology topology = generatedTopology(factory);
 
-        assertThat(topology.internalClass().isHidden()).isFalse();
-        assertThat(topology.internalClass().getName()).startsWith("io.trino.$gen.JoinFilterFunction");
+        assertThat(topology.internalClass().isHidden()).isTrue();
+        assertThat(topology.internalClass().getPackageName()).isEqualTo(JoinFilterFunctionCompiler.class.getPackageName());
         assertThat(topology.internalClass()).isAssignableTo(InternalJoinFilterFunction.class);
         assertThat(topology.wrapperClass().isHidden()).isFalse();
         assertThat(topology.wrapperClass().getName()).isEqualTo(StandardJoinFilterFunction.class.getName());
@@ -333,9 +342,20 @@ public class TestJoinFilterFunctionCompiler
     @Test
     public void testGeometricScalingFloor()
     {
-        for (int size : new int[] {1, 8, 64, 256}) {
+        for (int size : new int[] {1, 8, 64, 256, 512}) {
             assertLifecycle(size);
         }
+    }
+
+    @Test
+    public void testWideFilterUsesCompilerOwnedHelpers()
+    {
+        CompiledUnit unit = compiler(FUNCTION_RESOLUTION).compileInternalJoinFilterFunctionUnit(wideFilter(512), LAYOUT, 1, SQL_STANDARD);
+
+        assertThat(unit.report().classes()).hasSameSizeAs(unit.types());
+        assertThat(unit.report().classes())
+                .flatExtracting(classInfo -> classInfo.methods())
+                .hasSizeGreaterThan(3);
     }
 
     @Test

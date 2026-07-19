@@ -27,6 +27,7 @@ import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.addresses;
 import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.page;
 import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.wideFilter;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 
 public final class JoinFilterFunctionCompilerScalingExperiment
 {
@@ -75,7 +76,7 @@ public final class JoinFilterFunctionCompilerScalingExperiment
         long start = System.nanoTime();
         JoinFilterFunctionFactory factory;
         try {
-            factory = compiler.compileJoinFilterFunction(expression, LAYOUT, 1);
+            factory = compiler.compileJoinFilterFunction(expression, LAYOUT, 1, SQL_STANDARD);
         }
         catch (Throwable failure) {
             throw new AssertionError("size=" + size + " stage=GENERATE_DEFINE", failure);

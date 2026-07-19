@@ -272,34 +272,33 @@ final class ClassfileExpressionCompiler
                 case AND -> false;
                 case OR -> true;
             };
-            return ClassfileExpressionUtils.syntheticExpression(boolean.class, _ -> {
-                CodeBlock.Builder setup = CodeBlock.blockBuilder().description(node.operator().name());
-                Variable state = setup.declare("logicalState", constantInt(LOGICAL_DEFAULT));
-                for (Expression term : flattenLogicalTerms(node)) {
-                    CodeBlock.Builder evaluate = CodeBlock.blockBuilder();
-                    Variable termWasNull = evaluate.declare("logicalWasNull", constantFalse());
-                    Variable termValue = evaluate.declare("logicalTerm", compile(term, context, termWasNull));
-                    evaluate.append(IfStatement.builder()
-                            .condition(termWasNull)
-                            .then(block(state.set(constantInt(LOGICAL_NULL_SEEN))))
-                            .otherwise(IfStatement.builder()
-                                    .condition(termValue.equal(io.airlift.classfile.BytecodeExpressions.constantBoolean(shortCircuitValue)))
-                                    .then(block(state.set(constantInt(LOGICAL_SHORT_CIRCUIT))))
-                                    .build())
-                            .build());
-                    setup.append(block(IfStatement.builder()
-                            .condition(state.notEqual(constantInt(LOGICAL_SHORT_CIRCUIT)))
-                            .then(evaluate.build())
-                            .build()));
-                }
-                setup.append(wasNull.set(state.equal(constantInt(LOGICAL_NULL_SEEN))));
-                BytecodeExpression resultValue = state.equal(constantInt(LOGICAL_SHORT_CIRCUIT));
-                if (!shortCircuitValue) {
-                    resultValue = resultValue.not();
-                }
-                Variable result = setup.declare("logicalResult", resultValue);
-                return new ExpressionPlan(setup.build(), result);
-            });
+            CodeBlock.Builder setup = CodeBlock.blockBuilder().description(node.operator().name());
+            Variable state = setup.declare("logicalState", constantInt(LOGICAL_DEFAULT));
+            for (Expression term : flattenLogicalTerms(node)) {
+                CodeBlock.Builder evaluate = CodeBlock.blockBuilder();
+                Variable termWasNull = evaluate.declare("logicalWasNull", constantFalse());
+                Variable termValue = evaluate.declare("logicalTerm", compile(term, context, termWasNull));
+                evaluate.append(IfStatement.builder()
+                        .condition(termWasNull)
+                        .then(block(state.set(constantInt(LOGICAL_NULL_SEEN))))
+                        .otherwise(IfStatement.builder()
+                                .condition(termValue.equal(io.airlift.classfile.BytecodeExpressions.constantBoolean(shortCircuitValue)))
+                                .then(block(state.set(constantInt(LOGICAL_SHORT_CIRCUIT))))
+                                .build())
+                        .build());
+                setup.append(block(IfStatement.builder()
+                        .condition(state.notEqual(constantInt(LOGICAL_SHORT_CIRCUIT)))
+                        .then(evaluate.build())
+                        .build()));
+            }
+            setup.append(wasNull.set(state.equal(constantInt(LOGICAL_NULL_SEEN))));
+            BytecodeExpression resultValue = state.equal(constantInt(LOGICAL_SHORT_CIRCUIT));
+            if (!shortCircuitValue) {
+                resultValue = resultValue.not();
+            }
+            Variable result = setup.declare("logicalResult", resultValue);
+            ExpressionPlan plan = new ExpressionPlan(setup.build(), result);
+            return ClassfileExpressionUtils.syntheticExpression(boolean.class, _ -> plan);
         }
 
         private List<Expression> flattenLogicalTerms(Logical logical)

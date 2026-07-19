@@ -43,6 +43,7 @@ import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.page;
 import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.simpleFilter;
 import static io.trino.sql.gen.JoinFilterFunctionCompilerTestUtils.wideFilter;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 
 @State(Scope.Thread)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -78,14 +79,14 @@ public class BenchmarkJoinFilterFunctionCompiler
         }
         Page leftPage = page(values);
         rightPage = page(values);
-        factory = compiler().compileJoinFilterFunction(expression, LAYOUT, 1);
+        factory = compiler().compileJoinFilterFunction(expression, LAYOUT, 1, SQL_STANDARD);
         filter = factory.create(SESSION, addresses, List.of(leftPage));
     }
 
     @Benchmark
     public JoinFilterFunctionFactory generateDefine()
     {
-        return compiler().compileJoinFilterFunction(expression, LAYOUT, 1);
+        return compiler().compileJoinFilterFunction(expression, LAYOUT, 1, SQL_STANDARD);
     }
 
     @Benchmark
