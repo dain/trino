@@ -13,20 +13,32 @@
  */
 package io.trino.operator;
 
+import io.airlift.classfile.CompiledUnit;
+import io.airlift.classfile.DefinedUnit;
 import io.airlift.units.Duration;
 import io.trino.spi.block.Block;
+import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.Instruction;
+import java.lang.classfile.Opcode;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.ref.WeakReference;
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
 
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.Assert.assertEventually;
-import static java.lang.Math.toIntExact;
+import static java.lang.invoke.MethodHandles.filterReturnValue;
+import static java.lang.invoke.MethodHandles.insertArguments;
+import static java.lang.invoke.MethodType.methodType;
 import static java.util.Collections.nCopies;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -68,75 +80,194 @@ class TestFlatHashStrategyCompiler
     }
 
     @Test
-    void test()
+    void testCompilerOwnsPhysicalSplitting()
     {
-        // this will work with 100K columns, but that uses too much memory for the CI
-        FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(2_001, BIGINT), TYPE_OPERATORS);
-        FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(2_001, VARCHAR), TYPE_OPERATORS);
+        CompiledUnit smallUnit = FlatHashStrategyCompiler.compileFlatHashStrategyUnit(nCopies(2, BIGINT), TYPE_OPERATORS);
+        assertThat(smallUnit.report().classes()).hasSize(1);
+        int smallMethodCount = smallUnit.report().classes().stream()
+                .mapToInt(classInfo -> classInfo.methods().size())
+                .sum();
+
+        List<Type> wideTypes = new ArrayList<>();
+        for (int index = 0; index < 2_001; index++) {
+            wideTypes.add(index % 2 == 0 ? BIGINT : VARCHAR);
+        }
+        CompiledUnit wideUnit = FlatHashStrategyCompiler.compileFlatHashStrategyUnit(wideTypes, TYPE_OPERATORS);
+        assertThat(wideUnit.report().classes()).isNotEmpty();
+        assertThat(wideUnit.report().classes().stream()
+                .mapToInt(classInfo -> classInfo.methods().size())
+                .sum())
+                .isGreaterThan(smallMethodCount);
+        assertThat(wideUnit.types())
+                .allSatisfy(type -> assertThat(type.displayName()).doesNotContain("Chunk"));
+
+        DefinedUnit definedUnit = FlatHashStrategyCompiler.defineFlatHashStrategyUnit(wideUnit);
+        assertThat(definedUnit.types()).isEqualTo(wideUnit.types());
+        assertThat(definedUnit.types())
+                .allSatisfy(type -> {
+                    Class<?> generatedClass = definedUnit.definedClass(type);
+                    assertThat(generatedClass.isHidden()).isTrue();
+                    assertThat(generatedClass.getPackageName()).isEqualTo(FlatHashStrategyCompiler.class.getPackageName());
+                    assertThat(generatedClass.getClassLoader()).isSameAs(FlatHashStrategyCompiler.class.getClassLoader());
+                });
     }
 
     @Test
-    public void testMultiChunkIdenticalAndHash()
+    void testPhysicalSplittingBoundaries()
     {
-        int[] testColumns = {
-                FlatHashStrategyCompiler.COLUMNS_PER_CHUNK - 1,
-                FlatHashStrategyCompiler.COLUMNS_PER_CHUNK,
-                FlatHashStrategyCompiler.COLUMNS_PER_CHUNK + 1,
-        };
+        int[] testColumns = {499, 500, 501, 999, 1_000, 1_001, 1_999, 2_000, 2_001};
         for (int columns : testColumns) {
-            // All variable width, mix of nulls and non nulls
-            testVariableWidthColumns(columns);
-            // All fixed width
+            testMixedWidthColumns(columns);
             testFixedWidthColumns(columns);
         }
     }
 
-    private static void testVariableWidthColumns(int columns)
+    @Test
+    void testValueIdenticalEvaluationOrderAndShortCircuit()
     {
-        Block[] variableBlocks = createVariableWidthTestColumns(columns);
-        FlatHashStrategy hashStrategy = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(columns, VARCHAR), TYPE_OPERATORS);
-        byte[] fixedChunk = new byte[hashStrategy.getTotalFlatFixedLength()];
-        int variableLength = toIntExact(Arrays.stream(variableBlocks).mapToLong(block -> VARCHAR.getFlatVariableWidthSize(block, 0)).sum());
-        byte[] variableChunk = new byte[variableLength];
-        hashStrategy.writeFlat(variableBlocks, 0, fixedChunk, 0, variableChunk, 0);
-        assertThat(hashStrategy.valueIdentical(fixedChunk, 0, variableChunk, 0, variableBlocks, 0)).isTrue();
+        TrackingTypeOperators typeOperators = new TrackingTypeOperators();
+        FlatHashStrategy strategy = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(3, BIGINT), typeOperators);
+        Block equalValue = createLongsBlock(37L);
+        Block differentValue = createLongsBlock(38L);
+        Block nullValue = BIGINT.createBlockBuilder(null, 1).appendNull().buildValueBlock();
+        Block[] leftBlocks = {equalValue, equalValue, equalValue};
+        byte[] fixedChunk = new byte[strategy.getTotalFlatFixedLength()];
+        strategy.writeFlat(leftBlocks, 0, fixedChunk, 0, null, 0);
 
-        long blocksHash = hashStrategy.hash(variableBlocks, 0);
-        assertThat(hashStrategy.hash(fixedChunk, 0, variableChunk, 0)).isEqualTo(blocksHash);
+        assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, new Block[] {differentValue, equalValue, equalValue}, 0)).isFalse();
+        assertThat(typeOperators.calls()).containsExactly(0);
+
+        typeOperators.calls().clear();
+        assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, new Block[] {nullValue, equalValue, equalValue}, 0)).isFalse();
+        assertThat(typeOperators.calls()).isEmpty();
+
+        typeOperators.calls().clear();
+        assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, leftBlocks, 0)).isTrue();
+        assertThat(typeOperators.calls()).containsExactly(0, 1, 2);
+    }
+
+    @Test
+    void testValueIdenticalLoopEvaluationAndShortCircuit()
+    {
+        TrackingTypeOperators typeOperators = new TrackingTypeOperators();
+        FlatHashStrategy strategy = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(4, BIGINT), typeOperators);
+        Block equalValue = createLongsBlock(37L);
+        Block differentValue = createLongsBlock(38L);
+        Block zeroValue = createLongsBlock(0L);
+        Block nullValue = BIGINT.createBlockBuilder(null, 1).appendNull().buildValueBlock();
+        Block[] leftBlocks = {equalValue, equalValue, equalValue, equalValue};
+        byte[] fixedChunk = new byte[strategy.getTotalFlatFixedLength()];
+        strategy.writeFlat(leftBlocks, 0, fixedChunk, 0, null, 0);
+
+        assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, new Block[] {differentValue, equalValue, equalValue, equalValue}, 0)).isFalse();
+        assertThat(typeOperators.calls()).containsExactly(0);
+
+        typeOperators.calls().clear();
+        assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, new Block[] {nullValue, equalValue, equalValue, equalValue}, 0)).isFalse();
+        assertThat(typeOperators.calls()).isEmpty();
+
+        typeOperators.calls().clear();
+        assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, leftBlocks, 0)).isTrue();
+        assertThat(typeOperators.calls()).containsExactly(0, 0, 0, 0);
+
+        typeOperators.calls().clear();
+        Block[] nullAndZeros = {nullValue, zeroValue, zeroValue, zeroValue};
+        strategy.writeFlat(nullAndZeros, 0, fixedChunk, 0, null, 0);
+        assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, new Block[] {zeroValue, zeroValue, zeroValue, zeroValue}, 0)).isFalse();
+        assertThat(typeOperators.calls()).isEmpty();
+    }
+
+    @Test
+    void testValueIdenticalLoopConditionStopsAfterMismatch()
+    {
+        CompiledUnit unit = FlatHashStrategyCompiler.compileFlatHashStrategyUnit(nCopies(4, BIGINT), TYPE_OPERATORS);
+        long negativeOffsetBranches = ClassFile.of()
+                .parse(unit.classfile(unit.primaryType()))
+                .methods().stream()
+                .filter(method -> method.methodName().stringValue().equals("valueIdentical"))
+                .flatMap(method -> method.code().orElseThrow().elementStream())
+                .filter(Instruction.class::isInstance)
+                .map(Instruction.class::cast)
+                .filter(instruction -> instruction.opcode() == Opcode.IF_ICMPLT)
+                .count();
+
+        // One branch guards the field comparison body and one stops the loop backedge.
+        assertThat(negativeOffsetBranches).isEqualTo(2);
+    }
+
+    private static void testMixedWidthColumns(int columns)
+    {
+        Block longValue = createLongsBlock((long) Integer.MAX_VALUE + 1);
+        Block longNull = BIGINT.createBlockBuilder(null, 1).appendNull().buildValueBlock();
+        Block stringValue = createStringsBlock("test string");
+        Block stringNull = VARCHAR.createBlockBuilder(null, 1).appendNull().buildValueBlock();
+        List<Type> types = new ArrayList<>(columns);
+        Block[] blocks = new Block[columns];
+        for (int i = 0; i < columns; i++) {
+            boolean variableWidth = i % 2 == 0;
+            boolean isNull = i % 4 < 2;
+            types.add(variableWidth ? VARCHAR : BIGINT);
+            blocks[i] = variableWidth ? (isNull ? stringNull : stringValue) : (isNull ? longNull : longValue);
+        }
+
+        assertStrategyWorks(types, blocks);
     }
 
     private static void testFixedWidthColumns(int columns)
     {
-        Block[] fixedBlocks = createFixedWidthTestColumns(columns);
-        FlatHashStrategy hashStrategy = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(columns, BIGINT), TYPE_OPERATORS);
-        byte[] fixedChunk = new byte[hashStrategy.getTotalFlatFixedLength()];
-        byte[] variableChunk = null;
-        hashStrategy.writeFlat(fixedBlocks, 0, fixedChunk, 0, fixedChunk, 0);
-        assertThat(hashStrategy.valueIdentical(fixedChunk, 0, variableChunk, 0, fixedBlocks, 0)).isTrue();
+        Block longValue = createLongsBlock((long) Integer.MAX_VALUE + 1);
+        Block longNull = BIGINT.createBlockBuilder(null, 1).appendNull().buildValueBlock();
+        Block[] blocks = new Block[columns];
+        for (int i = 0; i < columns; i++) {
+            blocks[i] = i % 2 == 0 ? longNull : longValue;
+        }
+        assertStrategyWorks(nCopies(columns, BIGINT), blocks);
+    }
 
-        long blocksHash = hashStrategy.hash(fixedBlocks, 0);
+    private static void assertStrategyWorks(List<Type> types, Block[] blocks)
+    {
+        FlatHashStrategy hashStrategy = FlatHashStrategyCompiler.compileFlatHashStrategy(types, TYPE_OPERATORS);
+        byte[] fixedChunk = new byte[hashStrategy.getTotalFlatFixedLength()];
+        byte[] variableChunk = new byte[hashStrategy.getTotalVariableWidth(blocks, 0)];
+        hashStrategy.writeFlat(blocks, 0, fixedChunk, 0, variableChunk, 0);
+        assertThat(hashStrategy.valueIdentical(fixedChunk, 0, variableChunk, 0, blocks, 0)).isTrue();
+
+        long blocksHash = hashStrategy.hash(blocks, 0);
         assertThat(hashStrategy.hash(fixedChunk, 0, variableChunk, 0)).isEqualTo(blocksHash);
     }
 
-    private static Block[] createVariableWidthTestColumns(int columns)
+    private static boolean recordIdenticalCall(List<Integer> calls, int index, boolean result)
     {
-        Block nonNullBlock = createStringsBlock("test string");
-        Block nullsBlock = VARCHAR.createBlockBuilder(null, 1).appendNull().buildValueBlock();
-        Block[] blocks = new Block[columns];
-        for (int i = 0; i < columns; i++) {
-            blocks[i] = i % 2 == 0 ? nullsBlock : nonNullBlock;
-        }
-        return blocks;
+        calls.add(index);
+        return result;
     }
 
-    private static Block[] createFixedWidthTestColumns(int columns)
+    private static final class TrackingTypeOperators
+            extends TypeOperators
     {
-        Block nonNullBlock = createLongsBlock((long) Integer.MAX_VALUE + 1);
-        Block nullsBlock = BIGINT.createBlockBuilder(null, 1).appendNull().buildValueBlock();
-        Block[] blocks = new Block[columns];
-        for (int i = 0; i < columns; i++) {
-            blocks[i] = i % 2 == 0 ? nullsBlock : nonNullBlock;
+        private final List<Integer> calls = new ArrayList<>();
+        private int nextIndex;
+
+        @Override
+        public MethodHandle getIdenticalOperator(Type type, InvocationConvention callingConvention)
+        {
+            MethodHandle operator = super.getIdenticalOperator(type, callingConvention);
+            try {
+                MethodHandle recorder = MethodHandles.lookup().findStatic(
+                        TestFlatHashStrategyCompiler.class,
+                        "recordIdenticalCall",
+                        methodType(boolean.class, List.class, int.class, boolean.class));
+                recorder = insertArguments(recorder, 0, calls, nextIndex++);
+                return filterReturnValue(operator, recorder);
+            }
+            catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
         }
-        return blocks;
+
+        public List<Integer> calls()
+        {
+            return calls;
+        }
     }
 }

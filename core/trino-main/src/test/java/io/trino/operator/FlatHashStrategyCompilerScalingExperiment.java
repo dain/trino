@@ -13,6 +13,8 @@
  */
 package io.trino.operator;
 
+import io.airlift.classfile.CompiledUnit;
+import io.airlift.classfile.DefinedUnit;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.TypeOperators;
 
@@ -34,14 +36,31 @@ public final class FlatHashStrategyCompilerScalingExperiment
 
         for (int columnCount : columnCounts) {
             long start = System.nanoTime();
-            FlatHashStrategy strategy;
+            CompiledUnit unit;
             try {
-                strategy = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(columnCount, BIGINT), new TypeOperators());
+                unit = FlatHashStrategyCompiler.compileFlatHashStrategyUnit(nCopies(columnCount, BIGINT), new TypeOperators());
             }
             catch (Throwable failure) {
                 throw new AssertionError("columns=" + columnCount + " stage=GENERATE", failure);
             }
             long generated = System.nanoTime();
+            DefinedUnit definedUnit;
+            try {
+                definedUnit = FlatHashStrategyCompiler.defineFlatHashStrategyUnit(unit);
+            }
+            catch (Throwable failure) {
+                throw new AssertionError("columns=" + columnCount + " stage=DEFINE", failure);
+            }
+            long defined = System.nanoTime();
+
+            FlatHashStrategy strategy;
+            try {
+                strategy = FlatHashStrategyCompiler.constructFlatHashStrategy(definedUnit);
+            }
+            catch (Throwable failure) {
+                throw new AssertionError("columns=" + columnCount + " stage=CONSTRUCT", failure);
+            }
+            long constructed = System.nanoTime();
 
             try {
                 Block value = createLongsBlock(37L);
@@ -53,11 +72,24 @@ public final class FlatHashStrategyCompilerScalingExperiment
                 throw new AssertionError("columns=" + columnCount + " stage=FIRST_EXECUTION", failure);
             }
             long executed = System.nanoTime();
+            int methods = unit.report().classes().stream()
+                    .mapToInt(classInfo -> classInfo.methods().size())
+                    .sum();
+            int maxMethodBytes = unit.report().classes().stream()
+                    .flatMap(classInfo -> classInfo.methods().stream())
+                    .mapToInt(methodInfo -> methodInfo.codeBytes())
+                    .max()
+                    .orElse(0);
             System.out.printf(
-                    "columns=%d generateMicros=%d firstExecutionMicros=%d%n",
+                    "columns=%d classes=%d methods=%d maxMethodBytes=%d generateMicros=%d defineMicros=%d constructMicros=%d firstAccessMicros=%d%n",
                     columnCount,
+                    unit.report().classes().size(),
+                    methods,
+                    maxMethodBytes,
                     (generated - start) / 1_000,
-                    (executed - generated) / 1_000);
+                    (defined - generated) / 1_000,
+                    (constructed - defined) / 1_000,
+                    (executed - constructed) / 1_000);
         }
     }
 }
