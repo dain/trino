@@ -41,10 +41,10 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.sql.gen.InCodeGenerator.SwitchGenerationCase.DIRECT_SWITCH;
-import static io.trino.sql.gen.InCodeGenerator.SwitchGenerationCase.HASH_SWITCH;
-import static io.trino.sql.gen.InCodeGenerator.SwitchGenerationCase.SET_CONTAINS;
-import static io.trino.sql.gen.InCodeGenerator.checkSwitchGenerationCase;
+import static io.trino.sql.gen.InListGenerator.SwitchGenerationCase.DIRECT_SWITCH;
+import static io.trino.sql.gen.InListGenerator.SwitchGenerationCase.HASH_SWITCH;
+import static io.trino.sql.gen.InListGenerator.SwitchGenerationCase.SET_CONTAINS;
+import static io.trino.sql.gen.InListGenerator.checkSwitchGenerationCase;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.IrExpressions.constantNull;
 import static io.trino.testing.TestingConnectorSession.SESSION;
@@ -52,7 +52,7 @@ import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static java.lang.Float.floatToRawIntBits;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestInCodeGenerator
+public class TestInListGenerator
 {
     private final TestingFunctionResolution functionResolution = new TestingFunctionResolution();
 

@@ -100,7 +100,7 @@ class TestExpressionGeneration
         Lambda lambda = new Lambda(
                 ImmutableList.of(new Symbol(BIGINT, "value")),
                 new Reference(BIGINT, "value"));
-        Class<? extends Supplier<Object>> providerClass = LambdaBytecodeGenerator.compileLambdaProvider(
+        Class<? extends Supplier<Object>> providerClass = ClassfileLambdaGenerator.compileLambdaProvider(
                 lambda,
                 FUNCTIONS.getPlannerContext().getFunctionManager(),
                 FUNCTIONS.getMetadata(),
@@ -165,7 +165,7 @@ class TestExpressionGeneration
         Lambda lambda = new Lambda(
                 ImmutableList.of(new Symbol(BIGINT, "value")),
                 new Reference(BIGINT, "value"));
-        Class<? extends Supplier<Object>> providerClass = LambdaBytecodeGenerator.compileLambdaProvider(
+        Class<? extends Supplier<Object>> providerClass = ClassfileLambdaGenerator.compileLambdaProvider(
                 lambda,
                 FUNCTIONS.getPlannerContext().getFunctionManager(),
                 FUNCTIONS.getMetadata(),

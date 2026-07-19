@@ -71,7 +71,7 @@ import static org.openjdk.jmh.annotations.Mode.AverageTime;
 @Warmup(iterations = 6, time = 500, timeUnit = TimeUnit.MILLISECONDS)
 @Measurement(iterations = 6, time = 500, timeUnit = TimeUnit.MILLISECONDS)
 @BenchmarkMode(AverageTime)
-public class BenchmarkInCodeGenerator
+public class BenchmarkInExpression
 {
     @State(Scope.Thread)
     public static class BenchmarkData
@@ -192,7 +192,7 @@ public class BenchmarkInCodeGenerator
     }
 
     @Test
-    public void testBenchmarkInCodeGenerator()
+    public void testBenchmarkInExpression()
     {
         for (boolean columnarEvaluationEnabled : ImmutableList.of(true, false)) {
             BenchmarkData benchmarkData = new BenchmarkData();
@@ -205,6 +205,6 @@ public class BenchmarkInCodeGenerator
     static void main()
             throws RunnerException
     {
-        Benchmarks.benchmark(BenchmarkInCodeGenerator.class).run();
+        Benchmarks.benchmark(BenchmarkInExpression.class).run();
     }
 }

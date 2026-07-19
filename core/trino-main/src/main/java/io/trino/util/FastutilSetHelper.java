@@ -74,7 +74,7 @@ public final class FastutilSetHelper
 
         // 0.25 as the load factor is chosen because the argument set is assumed to be small (<10000),
         // and the return set is assumed to be read-heavy.
-        // The performance of InCodeGenerator heavily depends on the load factor being small.
+        // The performance of generated IN expressions heavily depends on the load factor being small.
         Class<?> javaElementType = type.getJavaType();
         if (javaElementType == long.class) {
             return createSetForLongJavaType((Set<Long>) set, type, hashCodeHandle, equalsHandle);

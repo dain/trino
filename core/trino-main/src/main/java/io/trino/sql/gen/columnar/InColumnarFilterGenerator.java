@@ -38,7 +38,7 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ClassfileClassTemplateCache;
-import io.trino.sql.gen.InCodeGenerator;
+import io.trino.sql.gen.InListGenerator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
@@ -192,7 +192,7 @@ public class InColumnarFilterGenerator
             switchBuilder.defaultCase(result.set(constantFalse()));
             return blockBuilder()
                     .append(IfStatement.builder()
-                            .condition(invokeStatic(InCodeGenerator.class, "isInteger", boolean.class, value))
+                            .condition(invokeStatic(InListGenerator.class, "isInteger", boolean.class, value))
                             .then(switchBuilder.build())
                             .otherwise(result.set(constantFalse()))
                             .build())

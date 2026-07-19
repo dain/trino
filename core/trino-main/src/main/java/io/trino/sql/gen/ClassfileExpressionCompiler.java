@@ -188,7 +188,7 @@ public final class ClassfileExpressionCompiler
                 lets);
     }
 
-    private final class Visitor
+    final class Visitor
             extends IrVisitor<BytecodeExpression, Context>
     {
         @Override
@@ -337,10 +337,10 @@ public final class ClassfileExpressionCompiler
             MethodHandle hashCodeHandle = functionManager.getScalarFunctionImplementation(hashCode, simpleConvention(FAIL_ON_NULL, NEVER_NULL)).getMethodHandle();
             MethodHandle indeterminateHandle = functionManager.getScalarFunctionImplementation(indeterminate, simpleConvention(FAIL_ON_NULL, NEVER_NULL)).getMethodHandle();
 
-            InCodeGenerator.SwitchGenerationCase generationCase = InCodeGenerator.checkSwitchGenerationCase(node.value().type(), node.valueList());
-            boolean useSet = generationCase == InCodeGenerator.SwitchGenerationCase.SET_CONTAINS;
-            boolean useDirectSwitch = generationCase == InCodeGenerator.SwitchGenerationCase.DIRECT_SWITCH;
-            boolean useHashSwitch = generationCase == InCodeGenerator.SwitchGenerationCase.HASH_SWITCH;
+            InListGenerator.SwitchGenerationCase generationCase = InListGenerator.checkSwitchGenerationCase(node.value().type(), node.valueList());
+            boolean useSet = generationCase == InListGenerator.SwitchGenerationCase.SET_CONTAINS;
+            boolean useDirectSwitch = generationCase == InListGenerator.SwitchGenerationCase.DIRECT_SWITCH;
+            boolean useHashSwitch = generationCase == InListGenerator.SwitchGenerationCase.HASH_SWITCH;
             Set<?> constantSet = Set.of();
             Set<Object> constantValues = new LinkedHashSet<>();
             List<Expression> remaining = new ArrayList<>();
@@ -409,7 +409,7 @@ public final class ClassfileExpressionCompiler
                     setup.append(IfStatement.builder()
                             .condition(complete.not())
                             .then(block(IfStatement.builder()
-                                    .condition(invokeStatic(InCodeGenerator.class, "isInteger", boolean.class, value))
+                                    .condition(invokeStatic(InListGenerator.class, "isInteger", boolean.class, value))
                                     .then(switchBuilder.build())
                                     .build()))
                             .build());

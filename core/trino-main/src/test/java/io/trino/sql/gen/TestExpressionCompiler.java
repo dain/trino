@@ -2083,7 +2083,7 @@ public class TestExpressionCompiler
                     .isEqualTo(value == null ? null : testValues.contains(value) ? true : null);
         }
 
-        // Test null-handling in default case of InCodeGenerator
+        // Test null-handling in the default IN case
         assertThat(assertions.expression("a IN (100, 101, if(rand()>=0, 1), if(rand()<0, 1))")
                 .binding("a", "1"))
                 .hasType(BOOLEAN)

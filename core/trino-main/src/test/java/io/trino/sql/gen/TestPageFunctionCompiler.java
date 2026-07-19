@@ -117,7 +117,6 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
-import static io.trino.sql.gen.RowConstructorCodeGenerator.MEGAMORPHIC_FIELD_COUNT;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -138,6 +137,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPageFunctionCompiler
 {
+    private static final int LARGE_ROW_FIELD_COUNT = 65;
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
     private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
@@ -537,7 +537,7 @@ public class TestPageFunctionCompiler
     @Test
     void testFilterWithLargeInputBackedRow()
     {
-        int fieldCount = MEGAMORPHIC_FIELD_COUNT + 1;
+        int fieldCount = LARGE_ROW_FIELD_COUNT;
         Reference input = new Reference(BIGINT, "$col_0");
         Row row = new Row(nCopies(fieldCount, input), RowType.anonymous(nCopies(fieldCount, BIGINT)));
         Expression filter = comparison(GREATER_THAN, new FieldReference(row, fieldCount - 1), new Constant(BIGINT, 2L));

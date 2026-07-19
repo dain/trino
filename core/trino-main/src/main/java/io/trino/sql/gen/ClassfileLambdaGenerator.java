@@ -257,7 +257,7 @@ public final class ClassfileLambdaGenerator
         return invokeDynamic(callSite, captures.toArray(BytecodeExpression[]::new));
     }
 
-    static Class<? extends Supplier<Object>> compileLambdaProvider(
+    public static Class<? extends Supplier<Object>> compileLambdaProvider(
             Lambda lambda,
             FunctionManager functionManager,
             Metadata metadata,

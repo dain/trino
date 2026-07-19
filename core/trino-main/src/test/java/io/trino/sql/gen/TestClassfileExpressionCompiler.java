@@ -21,13 +21,13 @@ import java.util.Set;
 
 import static io.trino.testing.InterfaceTestUtils.assertAllMethodsOverridden;
 
-class TestExpressionBytecodeCompiler
+class TestClassfileExpressionCompiler
 {
     @Test
     void testEveryExpressionConsidered()
             throws Exception
     {
-        assertAllMethodsOverridden(IrVisitor.class, ExpressionBytecodeCompiler.Visitor.class, Set.of(
+        assertAllMethodsOverridden(IrVisitor.class, ClassfileExpressionCompiler.Visitor.class, Set.of(
                 // process(expression, context) has a good default
                 IrVisitor.class.getMethod("process", Expression.class, Object.class /*context*/)));
     }
