@@ -13,18 +13,22 @@
  */
 package io.trino.operator;
 
+import io.airlift.units.Duration;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
 
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.Math.toIntExact;
 import static java.util.Collections.nCopies;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestFlatHashStrategyCompiler
@@ -35,8 +39,9 @@ class TestFlatHashStrategyCompiler
     void testGeneratedClassShapeAndCacheOwnership()
     {
         FlatHashStrategy generated = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(2, BIGINT), TYPE_OPERATORS);
-        assertThat(generated.getClass().getPackageName()).isEqualTo("io.trino.$gen");
-        assertThat(generated.getClass().isHidden()).isFalse();
+        assertThat(generated.getClass().getPackageName()).isEqualTo(FlatHashStrategyCompiler.class.getPackageName());
+        assertThat(generated.getClass().isHidden()).isTrue();
+        assertThat(generated.getClass().getClassLoader()).isSameAs(FlatHashStrategyCompiler.class.getClassLoader());
         assertThat(generated).isInstanceOf(FlatHashStrategy.class);
 
         FlatHashStrategyCompiler firstCompiler = new FlatHashStrategyCompiler(TYPE_OPERATORS, new NullSafeHashCompiler(TYPE_OPERATORS));
@@ -44,6 +49,22 @@ class TestFlatHashStrategyCompiler
         assertThat(firstCompiler.getFlatHashStrategy(nCopies(2, BIGINT)))
                 .isSameAs(firstCompiler.getFlatHashStrategy(nCopies(2, BIGINT)))
                 .isNotSameAs(secondCompiler.getFlatHashStrategy(nCopies(2, BIGINT)));
+    }
+
+    @Test
+    void testDirectCompilationDoesNotRetainGeneratedClasses()
+    {
+        WeakReference<Class<?>> generatedClass = compileCollectableClass();
+        assertEventually(new Duration(10, SECONDS), () -> {
+            System.gc();
+            assertThat(generatedClass.get()).isNull();
+        });
+    }
+
+    private static WeakReference<Class<?>> compileCollectableClass()
+    {
+        FlatHashStrategy strategy = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(2, BIGINT), TYPE_OPERATORS);
+        return new WeakReference<>(strategy.getClass());
     }
 
     @Test
