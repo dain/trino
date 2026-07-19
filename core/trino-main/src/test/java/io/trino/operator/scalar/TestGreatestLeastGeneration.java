@@ -25,13 +25,18 @@ import org.junit.jupiter.api.Test;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
 import static io.trino.operator.scalar.GreatestLeastTestSupport.generate;
+import static io.trino.operator.scalar.GreatestLeastTestSupport.generateMethodHandle;
 import static io.trino.operator.scalar.GreatestLeastTestSupport.longComparison;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
@@ -51,9 +56,20 @@ public class TestGreatestLeastGeneration
     {
         GeneratedFunction generated = atStage("GENERATE_DEFINE", () -> generate(false, 3, Long.class, longComparison(false)));
         Class<?> generatedClass = generated.generatedClass();
-        assertThat(generatedClass.isHidden()).isFalse();
-        assertThat(generatedClass.getPackageName()).isEqualTo("io.trino.$gen");
-        assertThat(generatedClass.getSimpleName()).startsWith("LongLongLong$greatest_");
+        assertThat(generatedClass.isHidden()).isTrue();
+        assertThat(generatedClass.getPackageName()).isEqualTo(AbstractGreatestLeast.class.getPackageName());
+        assertThat(generatedClass.getSimpleName()).startsWith("LongLongLong$greatest/");
+        assertThat(Arrays.stream(generatedClass.getDeclaredConstructors())
+                .map(Executable::getParameterTypes)
+                .flatMap(Arrays::stream)
+                .anyMatch(generatedClass::equals))
+                .isFalse();
+        assertThat(Arrays.stream(generatedClass.getDeclaredMethods())
+                .flatMap(method -> java.util.stream.Stream.concat(
+                        Arrays.stream(method.getParameterTypes()),
+                        java.util.stream.Stream.of(method.getReturnType())))
+                .anyMatch(generatedClass::equals))
+                .isFalse();
 
         assertThat(generatedClass.getDeclaredConstructors()).singleElement().satisfies(constructor -> {
             assertThat(Modifier.isPrivate(constructor.getModifiers())).isTrue();
@@ -166,6 +182,17 @@ public class TestGreatestLeastGeneration
         });
     }
 
+    @Test
+    void testInaccessibleRepresentationLinkageAndLifetime()
+    {
+        InaccessibleReferences references = compileAndExecuteInaccessibleRepresentation();
+        assertEventually(new Duration(10, SECONDS), () -> {
+            System.gc();
+            assertThat(references.representationClass().get()).isNull();
+            assertThat(references.classLoader().get()).isNull();
+        });
+    }
+
     private static WeakReference<Class<?>> compileAndExecuteCollectable()
     {
         try {
@@ -176,6 +203,64 @@ public class TestGreatestLeastGeneration
         catch (Throwable throwable) {
             throw new AssertionError(throwable);
         }
+    }
+
+    private static InaccessibleReferences compileAndExecuteInaccessibleRepresentation()
+    {
+        try (URLClassLoader pluginLoader = new URLClassLoader(new URL[0], TestGreatestLeastGeneration.class.getClassLoader())) {
+            Object first = pluginValue(pluginLoader, 7);
+            Class<?> pluginValueClass = first.getClass();
+            Object equal = pluginValue(pluginLoader, 7);
+            Object larger = pluginValue(pluginLoader, 9);
+            Object last = pluginValue(pluginLoader, 8);
+
+            MethodHandle generated = atStage(
+                    "GENERATE_DEFINE inaccessible representation",
+                    () -> generateMethodHandle(false, 4, pluginValueClass, pluginComparison()));
+            assertThat(generated.type().parameterList()).containsOnly(pluginValueClass);
+            assertThat(generated.type().returnType()).isEqualTo(pluginValueClass);
+            MethodHandle spreader = generated.asSpreader(Object[].class, 4);
+
+            assertThat(atStage("FIRST_EXECUTION inaccessible representation", () -> spreader.invoke(new Object[] {first, equal, larger, last})))
+                    .isSameAs(larger);
+
+            assertThat(atStage("FIRST_EXECUTION inaccessible null", () -> spreader.invoke(new Object[] {first, null, larger, last})))
+                    .isNull();
+
+            return new InaccessibleReferences(new WeakReference<>(pluginValueClass), new WeakReference<>(pluginLoader));
+        }
+        catch (Throwable throwable) {
+            throw new AssertionError(throwable);
+        }
+    }
+
+    private static MethodHandle pluginComparison()
+    {
+        try {
+            return MethodHandles.lookup().findStatic(
+                    TestGreatestLeastGeneration.class,
+                    "greaterThanPluginValue",
+                    methodType(boolean.class, PluginValue.class, PluginValue.class));
+        }
+        catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static boolean greaterThanPluginValue(PluginValue left, PluginValue right)
+    {
+        return left.value() > right.value();
+    }
+
+    private static Object pluginValue(ClassLoader classLoader, int value)
+    {
+        return Proxy.newProxyInstance(classLoader, new Class<?>[] {PluginValue.class}, (proxy, method, arguments) -> switch (method.getName()) {
+            case "value" -> value;
+            case "toString" -> Integer.toString(value);
+            case "hashCode" -> System.identityHashCode(proxy);
+            case "equals" -> proxy == arguments[0];
+            default -> throw new UnsupportedOperationException(method.toString());
+        });
     }
 
     private static MethodHandle comparison(Class<?> javaType, boolean min)
@@ -235,6 +320,13 @@ public class TestGreatestLeastGeneration
     }
 
     public record Box(int value, String name) {}
+
+    public interface PluginValue
+    {
+        int value();
+    }
+
+    private record InaccessibleReferences(WeakReference<Class<?>> representationClass, WeakReference<ClassLoader> classLoader) {}
 
     private static final class ComparisonProbe
     {

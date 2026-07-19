@@ -13,15 +13,14 @@
  */
 package io.trino.operator.scalar;
 
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.instruction.LabelNode;
+import io.airlift.classfile.ClassCompiler;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencies;
@@ -29,25 +28,21 @@ import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.Signature;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.CallSiteBinder;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.util.List;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.primitives.Primitives.wrap;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.isNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.or;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -55,20 +50,24 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.sql.gen.ClassfileExpressionUtils.accessibleType;
 import static io.trino.util.Failures.checkCondition;
 import static io.trino.util.MinMaxCompare.getMinMaxCompare;
 import static io.trino.util.MinMaxCompare.getMinMaxCompareFunctionDependencies;
 import static io.trino.util.Reflection.methodHandle;
 import static java.lang.invoke.MethodType.methodType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Collections.nCopies;
 import static java.util.stream.Collectors.joining;
 
 public abstract class AbstractGreatestLeast
         extends SqlScalarFunction
 {
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+
     private final boolean min;
 
     protected AbstractGreatestLeast(boolean min, String description)
@@ -118,58 +117,49 @@ public abstract class AbstractGreatestLeast
     private MethodHandle generate(String functionName, List<Class<?>> javaTypes, MethodHandle compareMethod)
     {
         checkCondition(javaTypes.size() <= 127, NOT_SUPPORTED, "Too many arguments for function call %s()", functionName);
-        String javaTypeName = javaTypes.stream()
+        List<Class<?>> accessibleTypes = javaTypes.stream()
+                .map(io.trino.sql.gen.ClassfileExpressionUtils::accessibleType)
+                .toList();
+        String javaTypeName = accessibleTypes.stream()
                 .map(Class::getSimpleName)
                 .collect(joining());
 
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(javaTypeName + "$" + functionName),
-                type(Object.class));
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(AbstractGreatestLeast.class.getPackageName() + "." + javaTypeName + "$" + functionName))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PRIVATE);
 
-        definition.declareDefaultConstructor(a(PRIVATE));
-
-        List<Parameter> parameters = IntStream.range(0, javaTypes.size())
-                .mapToObj(i -> arg("arg" + i, javaTypes.get(i)))
+        List<Parameter> parameters = IntStream.range(0, accessibleTypes.size())
+                .mapToObj(i -> arg("arg" + i, accessibleTypes.get(i)))
                 .collect(toImmutableList());
 
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                functionName,
-                type(wrap(javaTypes.get(0))),
-                parameters);
-
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-
-        CallSiteBinder binder = new CallSiteBinder();
-
-        Variable value = scope.declareVariable(wrap(javaTypes.get(0)), "value");
-
-        BytecodeExpression nullValue = constantNull(wrap(javaTypes.get(0)));
-        body.append(value.set(nullValue));
-
-        LabelNode done = new LabelNode("done");
+        Class<?> returnType = accessibleType(wrap(javaTypes.get(0)));
+        MethodDefinition method = definition.method(functionName, returnType, parameters.toArray(Parameter[]::new))
+                .access(PUBLIC, STATIC);
+        CodeBlock.Builder body = method.body();
+        Variable value = body.declare("value", constantNull(returnType));
 
         compareMethod = compareMethod.asType(methodType(boolean.class, compareMethod.type().wrap().parameterList()));
-        for (int i = 0; i < javaTypes.size(); i++) {
-            Parameter parameter = parameters.get(i);
-            BytecodeExpression invokeCompare = invoke(binder.bind(compareMethod), "compare", parameter, value);
-            body.append(new IfStatement()
-                    .condition(isNull(parameter))
-                    .ifTrue(new BytecodeBlock()
-                            .append(value.set(nullValue))
-                            .gotoLabel(done)));
-            body.append(new IfStatement()
-                    .condition(or(isNull(value), invokeCompare))
-                    .ifTrue(value.set(parameter)));
+        var comparison = boundMethodHandle(compareMethod);
+        for (Parameter parameter : parameters) {
+            CodeBlock.Builder argument = blockBuilder();
+            argument.append(IfStatement.builder()
+                    .condition(parameter.isNull())
+                    .then(block(constantNull(returnType).ret()))
+                    .build());
+            argument.append(IfStatement.builder()
+                    .condition(value.isNull().or(comparison.invoke(parameter, value)))
+                    .then(block(value.set(parameter)))
+                    .build());
+            body.append(argument.build());
         }
+        body.ret(value);
 
-        body.visitLabel(done);
-
-        body.append(value.ret());
-
-        Class<?> clazz = defineHiddenClass(definition, Object.class, binder.getClassData());
-        return methodHandle(clazz, method.getName(), javaTypes.toArray(new Class<?>[0]));
+        Class<?> generatedClass = HIDDEN_CLASS_DEFINER.defineUnit(ClassCompiler.forTarget(HIDDEN_CLASS_DEFINER.compilationTarget()).compileUnit(definition.build()))
+                .primaryClass();
+        MethodHandle generatedMethod = methodHandle(generatedClass, method.name(), accessibleTypes.toArray(Class<?>[]::new));
+        if (!accessibleTypes.equals(javaTypes)) {
+            generatedMethod = generatedMethod.asType(methodType(wrap(javaTypes.get(0)), javaTypes));
+        }
+        return generatedMethod;
     }
 }

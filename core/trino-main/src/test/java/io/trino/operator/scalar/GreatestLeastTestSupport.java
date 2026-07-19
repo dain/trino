@@ -40,13 +40,18 @@ public final class GreatestLeastTestSupport
 
     public static GeneratedFunction generate(boolean min, int arity, Class<?> javaType, MethodHandle comparison)
     {
+        MethodHandle method = generateMethodHandle(min, arity, javaType, comparison);
+        Class<?> generatedClass = MethodHandles.lookup().revealDirect(method).getDeclaringClass();
+        return new GeneratedFunction(min, method, method.asSpreader(Object[].class, arity), generatedClass);
+    }
+
+    public static MethodHandle generateMethodHandle(boolean min, int arity, Class<?> javaType, MethodHandle comparison)
+    {
         requireNonNull(javaType, "javaType is null");
         requireNonNull(comparison, "comparison is null");
         try {
             AbstractGreatestLeast function = min ? Least.LEAST : Greatest.GREATEST;
-            MethodHandle method = (MethodHandle) GENERATE.invoke(function, min ? "least" : "greatest", Collections.nCopies(arity, javaType), comparison);
-            Class<?> generatedClass = MethodHandles.lookup().revealDirect(method).getDeclaringClass();
-            return new GeneratedFunction(min, method, method.asSpreader(Object[].class, arity), generatedClass);
+            return (MethodHandle) GENERATE.invoke(function, min ? "least" : "greatest", Collections.nCopies(arity, javaType), comparison);
         }
         catch (ReflectiveOperationException e) {
             if (e.getCause() instanceof RuntimeException runtimeException) {
