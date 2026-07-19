@@ -13,7 +13,6 @@
  */
 package io.trino.sql.gen;
 
-import io.airlift.bytecode.DynamicClassLoader;
 import io.airlift.units.Duration;
 import io.trino.spi.TrinoException;
 import org.junit.jupiter.api.Test;
@@ -135,7 +134,7 @@ public class TestVarArgsToArrayAdapterGeneration
     }
 
     @Test
-    public void testLegacyGeneratedTopologyAndCollectability()
+    public void testHiddenGeneratedTopologyAndCollectability()
             throws Throwable
     {
         VarArgsToArrayAdapterGenerator.MethodHandleAndConstructor generated = generateVarArgsToArrayAdapter(
@@ -147,15 +146,15 @@ public class TestVarArgsToArrayAdapterGeneration
         Class<?> adapterClass = MethodHandles.publicLookup().revealDirect(generated.getMethodHandle()).getDeclaringClass();
         Class<?> factoryClass = MethodHandles.publicLookup().revealDirect(generated.getConstructor()).getDeclaringClass();
         assertThat(adapterClass).isSameAs(factoryClass);
-        assertThat(adapterClass.isHidden()).isFalse();
-        assertThat(adapterClass.getName()).startsWith("io.trino.$gen.VarArgsToListAdapter_");
-        assertThat(adapterClass.getClassLoader()).isInstanceOf(DynamicClassLoader.class);
+        assertThat(adapterClass.isHidden()).isTrue();
+        assertThat(adapterClass.getName()).startsWith("io.trino.sql.gen.VarArgsToArrayAdapter/");
+        assertThat(adapterClass.getClassLoader()).isSameAs(VarArgsToArrayAdapterGenerator.class.getClassLoader());
 
         GeneratedReferences references = generateExecuteAndRelease();
         assertEventually(new Duration(10, SECONDS), () -> {
             System.gc();
             assertThat(references.generatedClass().get()).isNull();
-            assertThat(references.classLoader().get()).isNull();
+            assertThat(references.classLoader().get()).isSameAs(VarArgsToArrayAdapterGenerator.class.getClassLoader());
         });
     }
 

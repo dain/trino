@@ -14,39 +14,39 @@
 package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
 import io.trino.annotation.UsedByGeneratedCode;
-import io.trino.util.Reflection;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Array;
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newArray;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.newArray;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Failures.checkCondition;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public final class VarArgsToArrayAdapterGenerator
 {
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+
     private VarArgsToArrayAdapterGenerator() {}
 
     public static class MethodHandleAndConstructor
@@ -110,20 +110,20 @@ public final class VarArgsToArrayAdapterGenerator
         checkArgument(methodType.returnType() == returnType, "returnType does not match");
         checkArgument(methodType.parameterList().equals(ImmutableList.of(Object.class, javaArrayType)), "parameter types do not match");
 
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        ClassDefinition classDefinition = new ClassDefinition(a(PUBLIC, FINAL), makeClassName("VarArgsToListAdapter"), type(Object.class));
-        classDefinition.declareDefaultConstructor(a(PRIVATE));
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(VarArgsToArrayAdapterGenerator.class.getPackageName() + ".VarArgsToArrayAdapter"))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PRIVATE);
 
         // generate userState constructor
-        MethodDefinition stateFactoryDefinition = classDefinition.declareMethod(a(PUBLIC, STATIC), "createState", type(VarArgsToArrayAdapterState.class));
+        MethodDefinition stateFactoryDefinition = definition.method("createState", VarArgsToArrayAdapterState.class)
+                .access(PUBLIC, STATIC);
 
-        stateFactoryDefinition.getBody()
+        stateFactoryDefinition.body()
                 .comment("create userState for current instance")
-                .append(
-                        newInstance(
-                                VarArgsToArrayAdapterState.class,
-                                loadConstant(callSiteBinder, userStateFactory, MethodHandle.class).invoke("invokeExact", Object.class),
-                                newArray(type(javaArrayType), argsLength).cast(Object.class)).ret());
+                .ret(newInstance(
+                        VarArgsToArrayAdapterState.class,
+                        boundMethodHandle(userStateFactory).invoke(),
+                        newArray(javaArrayType, argsLength).cast(Object.class)));
 
         // generate adapter method
         ImmutableList.Builder<Parameter> parameterListBuilder = ImmutableList.builder();
@@ -133,8 +133,9 @@ public final class VarArgsToArrayAdapterGenerator
         }
         List<Parameter> parameterList = parameterListBuilder.build();
 
-        MethodDefinition methodDefinition = classDefinition.declareMethod(a(PUBLIC, STATIC), "varArgsToArray", type(returnType), parameterList);
-        BytecodeBlock body = methodDefinition.getBody();
+        MethodDefinition methodDefinition = definition.method("varArgsToArray", returnType, parameterList.toArray(Parameter[]::new))
+                .access(PUBLIC, STATIC);
+        CodeBlock.Builder body = methodDefinition.body();
 
         BytecodeExpression userState = parameterList.get(0).getField("userState", Object.class);
         BytecodeExpression args = parameterList.get(0).getField("args", Object.class).cast(javaArrayType);
@@ -142,23 +143,33 @@ public final class VarArgsToArrayAdapterGenerator
             body.append(args.setElement(i, parameterList.get(i + 1)));
         }
 
-        body.append(
-                loadConstant(callSiteBinder, function, MethodHandle.class)
-                        .invoke("invokeExact", returnType, userState, args)
-                        .ret());
+        BytecodeExpression invocation = boundMethodHandle(function).invoke(userState, args);
+        if (returnType == void.class) {
+            body.append(invocation).ret();
+        }
+        else {
+            body.ret(invocation);
+        }
 
         // define class
-        Class<?> generatedClass = defineHiddenClass(classDefinition, Object.class, callSiteBinder.getClassData());
-        return new MethodHandleAndConstructor(
-                Reflection.methodHandle(
-                        generatedClass,
-                        "varArgsToArray",
-                        ImmutableList.builder()
-                                .add(VarArgsToArrayAdapterState.class)
-                                .addAll(nCopies(argsLength, javaType))
-                                .build()
-                                .toArray(new Class<?>[argsLength])),
-                Reflection.methodHandle(generatedClass, "createState"));
+        MethodHandles.Lookup generatedLookup = HIDDEN_CLASS_DEFINER.defineClass(definition.build());
+        Class<?> generatedClass = generatedLookup.lookupClass();
+        try {
+            return new MethodHandleAndConstructor(
+                    generatedLookup.findStatic(
+                            generatedClass,
+                            "varArgsToArray",
+                            MethodType.methodType(
+                                    returnType,
+                                    ImmutableList.<Class<?>>builder()
+                                            .add(VarArgsToArrayAdapterState.class)
+                                            .addAll(nCopies(argsLength, javaType))
+                                            .build())),
+                    generatedLookup.findStatic(generatedClass, "createState", MethodType.methodType(VarArgsToArrayAdapterState.class)));
+        }
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private static Class<?> toArrayClass(Class<?> elementType)
