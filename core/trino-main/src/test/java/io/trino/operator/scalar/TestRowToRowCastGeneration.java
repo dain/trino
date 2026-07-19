@@ -25,6 +25,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Executable;
+import java.util.Arrays;
+import java.util.stream.Stream;
 
 import static io.trino.operator.scalar.RowToRowCastTestSupport.anonymousRowType;
 import static io.trino.operator.scalar.RowToRowCastTestSupport.bigintRow;
@@ -59,8 +62,20 @@ class TestRowToRowCastGeneration
             throws Throwable
     {
         GeneratedCast generated = atStage("GENERATE_DEFINE", () -> generate(3));
-        assertThat(generated.generatedClass().isHidden()).isFalse();
-        assertThat(generated.generatedClass().getName()).startsWith("io.trino.$gen.RowCast$");
+        assertThat(generated.generatedClass().isHidden()).isTrue();
+        assertThat(generated.generatedClass().getPackageName()).isEqualTo(RowToRowCast.class.getPackageName());
+        assertThat(generated.generatedClass().getName()).startsWith(RowToRowCast.class.getPackageName() + ".RowCast$");
+        assertThat(Stream.concat(
+                        Arrays.stream(generated.generatedClass().getDeclaredConstructors()),
+                        Arrays.stream(generated.generatedClass().getDeclaredMethods()))
+                .map(Executable::getParameterTypes)
+                .flatMap(Arrays::stream)
+                .anyMatch(generated.generatedClass()::equals))
+                .isFalse();
+        assertThat(Arrays.stream(generated.generatedClass().getDeclaredMethods())
+                .map(method -> method.getReturnType())
+                .anyMatch(generated.generatedClass()::equals))
+                .isFalse();
 
         SqlRow input = atStage("CONSTRUCT", () -> bigintRow(3, 11));
         SqlRow output = atStage("FIRST_EXECUTION", () -> generated.execute(input));
