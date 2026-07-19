@@ -15,11 +15,11 @@ package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.DynamicClassLoader;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.StandardClassDefiner;
 import io.airlift.slice.Slice;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.ResolvedFunction;
@@ -80,6 +80,7 @@ import io.trino.testing.TestingConnectorSession;
 import io.trino.transaction.TransactionManager;
 import org.junit.jupiter.api.Test;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -92,13 +93,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.ClassGenerator.classGenerator;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
+import static io.airlift.classfile.Parameter.arg;
 import static io.airlift.slice.Slices.allocate;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createDoublesBlock;
@@ -131,6 +126,9 @@ import static io.trino.util.Reflection.field;
 import static io.trino.util.Reflection.methodHandle;
 import static java.lang.invoke.MethodHandles.dropArguments;
 import static java.lang.invoke.MethodHandles.insertArguments;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1082,34 +1080,28 @@ public class TestPageFunctionCompiler
 
     private static HiddenFunctions createHiddenFunctions()
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("HiddenValue"),
-                type(Object.class));
-        FieldDefinition valueField = classDefinition.declareField(a(PUBLIC), "value", int.class);
+        ClassDefinition classDefinition = ClassDefinition.define(ClassDesc.of(makeClassName("HiddenValue")))
+                .access(PUBLIC, FINAL);
+        FieldDefinition valueField = classDefinition.field("value", int.class).access(PUBLIC).build();
 
         Parameter constructorValue = arg("value", int.class);
-        MethodDefinition constructor = classDefinition.declareConstructor(a(PUBLIC), constructorValue);
-        constructor.getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class)
-                .append(constructor.getThis().setField(valueField, constructorValue))
+        MethodDefinition constructor = classDefinition.constructor(constructorValue).access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(valueField, constructorValue))
                 .ret();
 
-        Parameter identityValue = arg("value", classDefinition.getType());
-        MethodDefinition identity = classDefinition.declareMethod(a(PUBLIC, STATIC), "identity", classDefinition.getType(), identityValue);
-        identity.getBody()
-                .append(identityValue.ret());
+        Parameter identityValue = arg("value", classDefinition.type());
+        MethodDefinition identity = classDefinition.method("identity", classDefinition.type(), identityValue).access(PUBLIC, STATIC);
+        identity.body().ret(identityValue);
 
         Parameter longValue = arg("value", long.class);
-        MethodDefinition instanceIdentity = classDefinition.declareMethod(a(PUBLIC), "instanceIdentity", type(long.class), longValue);
-        instanceIdentity.getBody()
-                .append(longValue.ret());
+        MethodDefinition instanceIdentity = classDefinition.method("instanceIdentity", long.class, longValue).access(PUBLIC);
+        instanceIdentity.body().ret(longValue);
 
-        // defined in a separate class loader so the tests exercise the per accessed class
-        // lookup anchors for types the engine loader cannot see
-        Class<?> hiddenClass = classGenerator(new DynamicClassLoader(TestPageFunctionCompiler.class.getClassLoader()))
-                .defineClass(classDefinition, Object.class);
+        Class<?> hiddenClass = StandardClassDefiner.builder(TestPageFunctionCompiler.class.getClassLoader())
+                .build()
+                .defineClass(classDefinition.build());
         return new HiddenFunctions(
                 new HiddenType(hiddenClass),
                 insertArguments(constructorMethodHandle(hiddenClass, int.class), 0, 42),

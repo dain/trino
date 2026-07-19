@@ -29,9 +29,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
-import static io.airlift.bytecode.BytecodeUtils.toJavaIdentifierString;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.toJavaIdentifierString;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static java.lang.String.format;
 import static java.lang.reflect.AccessFlag.FINAL;
@@ -80,7 +80,7 @@ public class EmbedVersion
 
     private static Class<?> createWrapperClass(String baseClassName, Class<?> interfaceType, String methodName, Class<?> returnType)
     {
-        ClassDefinition classDefinition = ClassDefinition.define(ClassDesc.of(makeClassName(baseClassName).getJavaClassName()))
+        ClassDefinition classDefinition = ClassDefinition.define(ClassDesc.of(makeClassName(baseClassName)))
                 .access(PUBLIC, FINAL)
                 .addInterface(interfaceType);
 
