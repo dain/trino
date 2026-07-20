@@ -478,6 +478,12 @@ public final class AccumulatorCompiler
         }
 
         CodeBlock.Builder body = blockBuilder();
+        List<Variable> lambdaProviders = new ArrayList<>();
+        for (int index = 0; index < lambdaProviderFields.size(); index++) {
+            lambdaProviders.add(body.declare(
+                    "lambdaProvider" + index,
+                    thisVariable.getField(lambdaProviderFields.get(index)).invoke("get", Object.class)));
+        }
         Variable position = body.declare(int.class, "position");
         Variable rows = body.declare(int.class, "rows");
         Variable selectedPositions = body.declare(int[].class, "selectedPositions");
@@ -495,7 +501,7 @@ public final class AccumulatorCompiler
                         stateFields,
                         position,
                         parameterVariables,
-                        lambdaProviderFields,
+                        lambdaProviders,
                         inputFunction,
                         groupIds))
                 .build();
@@ -515,7 +521,7 @@ public final class AccumulatorCompiler
                                 stateFields,
                                 selectedPosition,
                                 parameterVariables,
-                                lambdaProviderFields,
+                                lambdaProviders,
                                 inputFunction,
                                 groupIds))
                         .build())
@@ -534,7 +540,7 @@ public final class AccumulatorCompiler
             List<FieldDefinition> stateFields,
             Variable position,
             List<Variable> parameterVariables,
-            List<FieldDefinition> lambdaProviderFields,
+            List<Variable> lambdaProviders,
             MethodHandle inputFunction,
             Optional<Parameter> groupIds)
     {
@@ -556,9 +562,7 @@ public final class AccumulatorCompiler
             parameters.add(variable.invoke("getUnderlyingValueBlock", ValueBlock.class));
             parameters.add(variable.invoke("getUnderlyingValuePosition", int.class, position));
         }
-        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
-            parameters.add(thisVariable.getField(lambdaProviderField).invoke("get", Object.class));
-        }
+        parameters.addAll(lambdaProviders);
         body.append(boundMethodHandle(inputFunction).invoke(parameters.toArray(BytecodeExpression[]::new)));
         return body.build();
     }

@@ -26,6 +26,9 @@ import org.junit.jupiter.api.Test;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongUnaryOperator;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static io.trino.operator.aggregation.AccumulatorCompilerTestUtils.aggregation;
@@ -128,6 +131,43 @@ class TestAccumulatorCompilerGeneration
         lambdaAccumulator.addInput(page(1, 1), AggregationMask.createSelectAll(1));
         assertThat(evaluate(lambdaAccumulator)).isEqualTo(21);
         assertThat(evaluate(lambdaCopy)).isEqualTo(18);
+    }
+
+    @Test
+    void testLambdaProviderEvaluationMatchesSpecializedLoop()
+    {
+        for (boolean specializedLoops : new boolean[] {false, true}) {
+            AtomicInteger calls = new AtomicInteger();
+            Supplier<Object> provider = () -> {
+                calls.incrementAndGet();
+                return (LongUnaryOperator) value -> value * 2;
+            };
+            AccumulatorFactory factory = aggregationWithLambda().compile(specializedLoops);
+            Accumulator accumulator = factory.createAccumulator(ImmutableList.of(provider));
+
+            accumulator.addInput(page(1, 1, 2, 3), AggregationMask.createSelectAll(3));
+            assertThat(calls).hasValue(1);
+            accumulator.addInput(page(1, 4, 5, 6), AggregationMask.createSelectedPositions(3, new int[] {1}, 1));
+            assertThat(calls).hasValue(2);
+            accumulator.addInput(page(1, 7, 8, 9), AggregationMask.createSelectNone(3));
+            assertThat(calls).hasValue(3);
+            assertThat(evaluate(accumulator)).isEqualTo(22);
+
+            GroupedAccumulator grouped = factory.createGroupedAccumulator(ImmutableList.of(provider));
+            grouped.setGroupCount(2);
+            grouped.addInput(new int[] {0, 1, 0}, page(1, 10, 20, 30), AggregationMask.createSelectedPositions(3, new int[] {0, 2}, 2));
+            assertThat(calls).hasValue(4);
+            grouped.addInput(new int[] {0, 1, 0}, page(1, 10, 20, 30), AggregationMask.createSelectNone(3));
+            assertThat(calls).hasValue(5);
+            assertThat(evaluate(grouped, 0)).isEqualTo(80);
+
+            Accumulator exceptional = factory.createAccumulator(ImmutableList.of((Supplier<Object>) () -> {
+                throw new IllegalStateException("provider failure");
+            }));
+            assertThatThrownBy(() -> exceptional.addInput(page(1, -1), AggregationMask.createSelectNone(1)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("provider failure");
+        }
     }
 
     @Test
