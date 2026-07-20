@@ -39,8 +39,8 @@ import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.compiler;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.incrementRoutine;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.inputIncrementRoutine;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.lambdaCachedRoutine;
-import static io.trino.util.Reflection.constructorMethodHandle;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
+import static io.trino.util.Reflection.constructorMethodHandle;
 
 @State(Scope.Thread)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -50,7 +50,7 @@ import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 @Measurement(iterations = 10)
 public class BenchmarkSqlRoutineCompiler
 {
-    @Param({"simple", "control64", "controlInput64", "lambdaCached"})
+    @Param({"simple", "control64", "controlInput32", "controlInput48", "controlInput64", "lambdaCached"})
     private String shape;
 
     private IrRoutine routine;
@@ -68,6 +68,8 @@ public class BenchmarkSqlRoutineCompiler
         routine = switch (shape) {
             case "simple" -> incrementRoutine(1);
             case "control64" -> incrementRoutine(64);
+            case "controlInput32" -> inputIncrementRoutine(32);
+            case "controlInput48" -> inputIncrementRoutine(48);
             case "controlInput64" -> inputIncrementRoutine(64);
             case "lambdaCached" -> lambdaCachedRoutine();
             default -> throw new IllegalArgumentException(shape);
@@ -80,7 +82,7 @@ public class BenchmarkSqlRoutineCompiler
                 .collect(onlyElement()));
         Object instance = constructor.invoke();
         execution = run.bindTo(instance).bindTo(SESSION.toConnectorSession());
-        inputExecution = shape.equals("controlInput64") || shape.equals("lambdaCached");
+        inputExecution = shape.startsWith("controlInput") || shape.equals("lambdaCached");
         input = 1_000;
     }
 
@@ -111,7 +113,7 @@ public class BenchmarkSqlRoutineCompiler
     void testBenchmark()
             throws Throwable
     {
-        for (String shape : new String[] {"simple", "control64", "controlInput64", "lambdaCached"}) {
+        for (String shape : new String[] {"simple", "control64", "controlInput32", "controlInput48", "controlInput64", "lambdaCached"}) {
             this.shape = shape;
             setup();
             generateDefine();

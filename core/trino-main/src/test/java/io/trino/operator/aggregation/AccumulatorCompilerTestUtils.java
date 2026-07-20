@@ -51,6 +51,7 @@ public final class AccumulatorCompilerTestUtils
     private static final AccumulatorStateSerializer<LongState> STATE_SERIALIZER = StateCompiler.generateStateSerializer(LongState.class);
 
     private static final MethodHandle INPUT = methodHandle(AccumulatorCompilerTestUtils.class, "input", LongState.class, ValueBlock.class, int.class);
+    private static final MethodHandle INPUT_ZERO_ARGUMENTS = methodHandle(AccumulatorCompilerTestUtils.class, "inputZeroArguments", LongState.class);
     private static final MethodHandle INPUT_TWO_ARGUMENTS = methodHandle(AccumulatorCompilerTestUtils.class, "inputTwoArguments", LongState.class, ValueBlock.class, int.class, ValueBlock.class, int.class);
     private static final MethodHandle INPUT_THREE_ARGUMENTS = methodHandle(AccumulatorCompilerTestUtils.class, "inputThreeArguments", LongState.class, ValueBlock.class, int.class, ValueBlock.class, int.class, ValueBlock.class, int.class);
     private static final MethodHandle INPUT_FOUR_ARGUMENTS = methodHandle(AccumulatorCompilerTestUtils.class, "inputFourArguments", LongState.class, ValueBlock.class, int.class, ValueBlock.class, int.class, ValueBlock.class, int.class, ValueBlock.class, int.class);
@@ -119,6 +120,17 @@ public final class AccumulatorCompilerTestUtils
                 .lambdaInterfaces(LongUnaryOperator.class)
                 .build();
         return new TestAggregation(signature(1, true), implementation, nullability(1, true));
+    }
+
+    public static TestAggregation zeroArgumentAggregation()
+    {
+        AggregationImplementation implementation = AggregationImplementation.builder()
+                .inputFunction(INPUT_ZERO_ARGUMENTS)
+                .combineFunction(COMBINE)
+                .outputFunction(OUTPUT)
+                .accumulatorStateDescriptor(LongState.class, STATE_SERIALIZER, STATE_FACTORY)
+                .build();
+        return new TestAggregation(signature(0, false), implementation, nullability(0, false));
     }
 
     public static TestAggregation consumingAggregation(int argumentCount)
@@ -305,6 +317,11 @@ public final class AccumulatorCompilerTestUtils
     public static void inputWithLambda(LongState state, ValueBlock block, int position, LongUnaryOperator lambda)
     {
         state.setValue(state.getValue() + lambda.applyAsLong(BIGINT.getLong(block, position)));
+    }
+
+    public static void inputZeroArguments(LongState state)
+    {
+        state.setValue(state.getValue() + 1);
     }
 
     public static void inputTwoArguments(LongState state, ValueBlock block0, int position0, ValueBlock block1, int position1)
