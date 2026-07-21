@@ -17,16 +17,20 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Ordering;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BoundMethodHandle;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassCompiler;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.CompiledClass;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.StandardClassDefiner;
+import io.airlift.classfile.Statement;
+import io.airlift.classfile.Variable;
 import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 import io.trino.array.BlockBigArray;
@@ -55,11 +59,16 @@ import io.trino.spi.function.InternalDataAccessor;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.CallSiteBinder;
-import io.trino.sql.gen.SqlTypeBytecodeExpression;
 
 import java.lang.annotation.Annotation;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.DynamicCallSiteDesc;
+import java.lang.constant.MethodHandleDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -70,6 +79,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -78,30 +89,25 @@ import static com.google.common.base.CaseFormat.UPPER_CAMEL;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantBoolean;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantClass;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantLong;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNumber;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantString;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.defaultValue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.equal;
-import static io.airlift.bytecode.expression.BytecodeExpressions.getStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.isNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
-import static io.airlift.bytecode.expression.BytecodeExpressions.setStatic;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
+import static io.airlift.classfile.BytecodeExpressions.constantClass;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
+import static io.airlift.classfile.BytecodeExpressions.constantNumber;
+import static io.airlift.classfile.BytecodeExpressions.constantString;
+import static io.airlift.classfile.BytecodeExpressions.constantTrue;
+import static io.airlift.classfile.BytecodeExpressions.defaultValue;
+import static io.airlift.classfile.BytecodeExpressions.getStatic;
+import static io.airlift.classfile.BytecodeExpressions.invokeDynamic;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.BytecodeExpressions.setStatic;
+import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -109,21 +115,88 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
-import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 import static io.trino.type.UnknownType.UNKNOWN;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.isClassDumpEnabled;
-import static io.trino.util.CompilerUtils.makeClassName;
-import static io.trino.util.Reflection.constructorMethodHandle;
 import static java.lang.String.format;
+import static java.lang.constant.ConstantDescs.CD_CallSite;
+import static java.lang.constant.ConstantDescs.CD_MethodHandle;
+import static java.lang.constant.ConstantDescs.CD_MethodHandles_Lookup;
+import static java.lang.constant.ConstantDescs.CD_MethodType;
+import static java.lang.constant.ConstantDescs.CD_String;
+import static java.lang.constant.ConstantDescs.CD_void;
 import static java.lang.invoke.MethodType.methodType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Objects.requireNonNull;
 
 public final class StateCompiler
 {
+    private static final String GENERATED_PACKAGE = "io.trino.$gen";
+    private static final AtomicLong CLASS_ID = new AtomicLong();
+
     private StateCompiler() {}
+
+    private static ClassDefinition generatedClass(String name)
+    {
+        return ClassDefinition.define(ClassDesc.of(GENERATED_PACKAGE + "." + name + "_" + CLASS_ID.incrementAndGet()))
+                .access(PUBLIC, FINAL);
+    }
+
+    private record HiddenClassContext(HiddenClassDefiner definer)
+    {
+        private static HiddenClassContext create(ClassLoader classLoader)
+        {
+            String anchorName = GENERATED_PACKAGE + "." + UUID.randomUUID().toString().replace("-", "");
+            ClassDefinition hostDefinition = ClassDefinition.define(ClassDesc.of(anchorName)).access(FINAL);
+            hostDefinition.method("lookup", MethodHandles.Lookup.class)
+                    .access(PRIVATE, STATIC)
+                    .body()
+                    .ret(invokeStatic(MethodHandles.class, "lookup", MethodHandles.Lookup.class));
+
+            StandardClassDefiner hostDefiner = StandardClassDefiner.builder(StateCompiler.class.getClassLoader())
+                    .overrideLoader(classLoader)
+                    .build();
+            Class<?> hostClass = hostDefiner.defineClass(hostDefinition.build());
+            try {
+                Method lookupMethod = hostClass.getDeclaredMethod("lookup");
+                if (!lookupMethod.trySetAccessible()) {
+                    throw new IllegalStateException("Could not access generated class lookup anchor");
+                }
+                MethodHandles.Lookup hostLookup = (MethodHandles.Lookup) lookupMethod.invoke(null);
+                return new HiddenClassContext(HiddenClassDefiner.builder(hostLookup).build());
+            }
+            catch (ReflectiveOperationException e) {
+                throw new RuntimeException(e);
+            }
+        }
+
+        private <T> HiddenClass<T> define(ClassDefinition definition, Class<T> expectedType)
+        {
+            CompiledClass compiledClass = ClassCompiler.forTarget(definer.compilationTarget()).compileClass(definition.build());
+            MethodHandles.Lookup lookup = definer.defineCompiledClass(compiledClass);
+            return new HiddenClass<>(lookup, lookup.lookupClass().asSubclass(expectedType));
+        }
+    }
+
+    private static HiddenClassContext hiddenClassContext(ClassLoader classLoader)
+    {
+        return HiddenClassContext.create(classLoader);
+    }
+
+    private record HiddenClass<T>(MethodHandles.Lookup lookup, Class<? extends T> type)
+    {
+        private MethodHandle constructor()
+        {
+            try {
+                return lookup.findConstructor(type, methodType(void.class))
+                        .asType(methodType(AccumulatorState.class));
+            }
+            catch (NoSuchMethodException | IllegalAccessException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
 
     private static Class<?> getBigArrayType(Class<?> type)
     {
@@ -211,24 +284,17 @@ public final class StateCompiler
             }
         }
 
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(clazz.getSimpleName() + "Serializer"),
-                type(Object.class),
-                type(AccumulatorStateSerializer.class));
-
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-
-        // Generate constructor
-        definition.declareDefaultConstructor(a(PUBLIC));
+        HiddenClassContext context = hiddenClassContext(clazz.getClassLoader());
+        ClassDefinition definition = generatedClass(clazz.getSimpleName() + "Serializer")
+                .addInterface(AccumulatorStateSerializer.class);
+        definition.defaultConstructor().access(PUBLIC);
 
         List<StateField> fields = enumerateFields(clazz, fieldTypes);
-        generateGetSerializedType(definition, fields, callSiteBinder);
-        generateSerialize(definition, callSiteBinder, clazz, fields);
-        generateDeserialize(definition, callSiteBinder, clazz, fields);
+        generateGetSerializedType(definition, fields);
+        generateSerialize(definition, clazz, fields);
+        generateDeserialize(definition, clazz, fields);
 
-        // the serializer may reference the plugin-defined state interface by name
-        Class<?> serializerClass = defineHiddenClass(definition, AccumulatorStateSerializer.class, clazz, callSiteBinder.getClassData());
+        Class<? extends AccumulatorStateSerializer> serializerClass = context.define(definition, AccumulatorStateSerializer.class).type();
         try {
             //noinspection unchecked
             return (AccumulatorStateSerializer<T>) serializerClass.getConstructor().newInstance();
@@ -238,17 +304,13 @@ public final class StateCompiler
         }
     }
 
-    private static void generateGetSerializedType(ClassDefinition definition, List<StateField> fields, CallSiteBinder callSiteBinder)
+    private static void generateGetSerializedType(ClassDefinition definition, List<StateField> fields)
     {
-        BytecodeBlock body = definition.declareMethod(a(PUBLIC), "getSerializedType", type(Type.class)).getBody();
-
         Type type = getSerializedType(fields);
-
-        if (isClassDumpEnabled()) {
-            body.comment("return %s", type.getTypeDescriptor());
-        }
-        body.append(constantType(callSiteBinder, type))
-                .retObject();
+        MethodDefinition method = definition.method("getSerializedType", Type.class).access(PUBLIC);
+        method.body()
+                .comment("return " + type.getTypeDescriptor())
+                .ret(sqlType(type));
     }
 
     private static Type getSerializedType(List<StateField> fields)
@@ -280,89 +342,90 @@ public final class StateCompiler
         return null;
     }
 
-    private static <T extends AccumulatorState> void generateDeserialize(ClassDefinition definition, CallSiteBinder binder, Class<T> clazz, List<StateField> fields)
+    private static <T extends AccumulatorState> void generateDeserialize(ClassDefinition definition, Class<T> clazz, List<StateField> fields)
     {
         Parameter block = arg("block", Block.class);
         Parameter index = arg("index", int.class);
         Parameter state = arg("state", AccumulatorState.class);
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "deserialize", type(void.class), block, index, state);
-        BytecodeBlock deserializerBody = method.getBody();
-        Scope scope = method.getScope();
+        MethodDefinition method = definition.method("deserialize", void.class, block, index, state).access(PUBLIC);
+        CodeBlock.Builder deserializerBody = method.body();
         if (fields.size() == 1) {
             StateField field = getOnlyElement(fields);
             Method setter = getSetter(clazz, field);
             if (!field.isPrimitiveType()) {
-                deserializerBody.append(new IfStatement()
+                deserializerBody.append(IfStatement.builder()
                         .condition(block.invoke("isNull", boolean.class, index))
-                        .ifTrue(state.cast(setter.getDeclaringClass()).invoke(setter, constantNull(field.getType())))
-                        .ifFalse(state.cast(setter.getDeclaringClass()).invoke(setter, constantType(binder, field.getSqlType()).getValue(block, index))));
+                        .then(state.cast(setter.getDeclaringClass()).invoke(setter, constantNull(field.getType())))
+                        .otherwise(state.cast(setter.getDeclaringClass()).invoke(setter, readValue(field.getSqlType(), block, index).cast(field.getType())))
+                        .build());
             }
             else {
                 // For primitive type, we need to cast here because we serialize byte fields with TINYINT/INTEGER (whose java type is long).
                 deserializerBody.append(
                         state.cast(setter.getDeclaringClass()).invoke(
                                 setter,
-                                constantType(binder, field.getSqlType()).getValue(block, index).cast(field.getType())));
+                                readValue(field.getSqlType(), block, index).cast(field.getType())));
             }
         }
         else if (fields.size() > 1) {
-            Variable row = scope.declareVariable("row", deserializerBody, constantType(binder, getSerializedType(fields)).cast(RowType.class).invoke("getObject", SqlRow.class, block, index));
-            Variable rawIndex = scope.declareVariable("rawIndex", deserializerBody, row.invoke("getRawIndex", int.class));
-            Variable fieldBlock = scope.declareVariable(Block.class, "fieldBlock");
+            Variable row = deserializerBody.declare("row", sqlType(getSerializedType(fields)).cast(RowType.class).invoke("getObject", SqlRow.class, block, index));
+            Variable rawIndex = deserializerBody.declare("rawIndex", row.invoke("getRawIndex", int.class));
 
-            int position = 0;
-            for (StateField field : fields) {
+            for (int position = 0; position < fields.size(); position++) {
+                StateField field = fields.get(position);
                 Method setter = getSetter(clazz, field);
-                deserializerBody.append(fieldBlock.set(row.invoke("getRawFieldBlock", Block.class, constantInt(position))));
+                CodeBlock.Builder fieldBody = CodeBlock.blockBuilder();
+                Variable fieldBlock = fieldBody.declare("fieldBlock", row.invoke("getRawFieldBlock", Block.class, constantInt(position)));
                 if (!field.isPrimitiveType()) {
-                    deserializerBody.append(new IfStatement()
+                    fieldBody.append(IfStatement.builder()
                             .condition(fieldBlock.invoke("isNull", boolean.class, rawIndex))
-                            .ifTrue(state.cast(setter.getDeclaringClass()).invoke(setter, constantNull(field.getType())))
-                            .ifFalse(state.cast(setter.getDeclaringClass()).invoke(setter, constantType(binder, field.getSqlType()).getValue(fieldBlock, rawIndex))));
+                            .then(state.cast(setter.getDeclaringClass()).invoke(setter, constantNull(field.getType())))
+                            .otherwise(state.cast(setter.getDeclaringClass()).invoke(setter, readValue(field.getSqlType(), fieldBlock, rawIndex).cast(field.getType())))
+                            .build());
                 }
                 else {
                     // For primitive type, we need to cast here because we serialize byte fields with TINYINT/INTEGER (whose java type is long).
-                    deserializerBody.append(
+                    fieldBody.append(
                             state.cast(setter.getDeclaringClass()).invoke(
                                     setter,
-                                    constantType(binder, field.getSqlType()).getValue(fieldBlock, rawIndex).cast(field.getType())));
+                                    readValue(field.getSqlType(), fieldBlock, rawIndex).cast(field.getType())));
                 }
-                position++;
+                deserializerBody.append(fieldBody.build());
             }
         }
         deserializerBody.ret();
     }
 
-    private static <T> void generateSerialize(ClassDefinition definition, CallSiteBinder binder, Class<T> clazz, List<StateField> fields)
+    private static <T> void generateSerialize(ClassDefinition definition, Class<T> clazz, List<StateField> fields)
     {
         Parameter state = arg("state", AccumulatorState.class);
         Parameter out = arg("out", BlockBuilder.class);
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "serialize", type(void.class), state, out);
-        Scope scope = method.getScope();
-        BytecodeBlock serializerBody = method.getBody();
+        MethodDefinition method = definition.method("serialize", void.class, state, out).access(PUBLIC);
+        CodeBlock.Builder serializerBody = method.body();
 
         if (fields.isEmpty()) {
             serializerBody.append(out.invoke("appendNull", BlockBuilder.class).pop());
         }
         else if (fields.size() == 1) {
             Method getter = getGetter(clazz, getOnlyElement(fields));
-            SqlTypeBytecodeExpression sqlType = constantType(binder, getOnlyElement(fields).getSqlType());
-            Variable fieldValue = scope.declareVariable(getter.getReturnType(), "value");
+            Type type = getOnlyElement(fields).getSqlType();
+            Variable fieldValue = serializerBody.declare(getter.getReturnType(), "value");
             serializerBody.append(fieldValue.set(state.cast(getter.getDeclaringClass()).invoke(getter)));
             if (!getOnlyElement(fields).isPrimitiveType()) {
-                serializerBody.append(new IfStatement()
-                        .condition(equal(fieldValue, constantNull(getter.getReturnType())))
-                        .ifTrue(out.invoke("appendNull", BlockBuilder.class).pop())
-                        .ifFalse(sqlType.writeValue(out, fieldValue)));
+                serializerBody.append(IfStatement.builder()
+                        .condition(fieldValue.isNull())
+                        .then(out.invoke("appendNull", BlockBuilder.class).pop())
+                        .otherwise(writeValue(type, out, fieldValue))
+                        .build());
             }
             else {
                 // For primitive type, we need to cast here because we serialize byte fields with TINYINT/INTEGER (whose java type is long).
-                serializerBody.append(sqlType.writeValue(out, fieldValue.cast(getOnlyElement(fields).getSqlType().getJavaType())));
+                serializerBody.append(writeValue(type, out, fieldValue.cast(type.getJavaType())));
             }
         }
         else {
-            MethodDefinition serializeToRow = generateSerializeToRow(definition, binder, clazz, fields);
-            BytecodeExpression rowEntryBuilder = generateMetafactory(RowValueBuilder.class, serializeToRow, ImmutableList.of(state));
+            MethodDefinition serializeToRow = generateSerializeToRow(definition, clazz, fields);
+            BytecodeExpression rowEntryBuilder = generateRowValueBuilder(definition, serializeToRow, state);
             serializerBody.append(out.cast(RowBlockBuilder.class).invoke("buildEntry", void.class, rowEntryBuilder));
         }
         serializerBody.ret();
@@ -370,42 +433,108 @@ public final class StateCompiler
 
     private static MethodDefinition generateSerializeToRow(
             ClassDefinition definition,
-            CallSiteBinder binder,
             Class<?> clazz,
             List<StateField> fields)
     {
         Parameter state = arg("state", AccumulatorState.class);
-        Parameter fieldBuilders = arg("fieldBuilders", type(List.class, BlockBuilder.class));
-        MethodDefinition method = definition.declareMethod(a(PRIVATE, STATIC), "serialize", type(void.class), state, fieldBuilders);
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
+        Parameter fieldBuilders = arg("fieldBuilders", List.class);
+        MethodDefinition method = definition.method("serialize", void.class, state, fieldBuilders).access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
 
-        Variable fieldBuilder = scope.getOrCreateTempVariable(BlockBuilder.class);
         for (int i = 0; i < fields.size(); i++) {
             StateField field = fields.get(i);
             Method getter = getGetter(clazz, field);
-
-            SqlTypeBytecodeExpression sqlType = constantType(binder, field.getSqlType());
-
-            Variable fieldValue = scope.getOrCreateTempVariable(getter.getReturnType());
-            body.append(fieldValue.set(state.cast(getter.getDeclaringClass()).invoke(getter)));
-
-            body.append(fieldBuilder.set(fieldBuilders.invoke("get", Object.class, constantInt(i)).cast(BlockBuilder.class)));
+            CodeBlock.Builder fieldBody = CodeBlock.blockBuilder();
+            Variable fieldValue = fieldBody.declare("fieldValue", state.cast(getter.getDeclaringClass()).invoke(getter));
+            Variable fieldBuilder = fieldBody.declare("fieldBuilder", fieldBuilders.invoke("get", Object.class, constantInt(i)).cast(BlockBuilder.class));
 
             if (!field.isPrimitiveType()) {
-                body.append(new IfStatement().condition(equal(fieldValue, constantNull(getter.getReturnType())))
-                        .ifTrue(fieldBuilder.invoke("appendNull", BlockBuilder.class).pop())
-                        .ifFalse(sqlType.writeValue(fieldBuilder, fieldValue)));
+                fieldBody.append(IfStatement.builder()
+                        .condition(fieldValue.isNull())
+                        .then(fieldBuilder.invoke("appendNull", BlockBuilder.class).pop())
+                        .otherwise(writeValue(field.getSqlType(), fieldBuilder, fieldValue))
+                        .build());
             }
             else {
                 // For primitive type, we need to cast here because we serialize byte fields with TINYINT/INTEGER (whose java type is long).
-                body.append(sqlType.writeValue(fieldBuilder, fieldValue.cast(field.getSqlType().getJavaType())));
+                fieldBody.append(writeValue(field.getSqlType(), fieldBuilder, fieldValue.cast(field.getSqlType().getJavaType())));
             }
-            scope.releaseTempVariableForReuse(fieldValue);
+            body.append(fieldBody.build());
         }
-        scope.releaseTempVariableForReuse(fieldBuilder);
         body.ret();
         return method;
+    }
+
+    private static BytecodeExpression generateRowValueBuilder(ClassDefinition definition, MethodDefinition targetMethod, BytecodeExpression state)
+    {
+        MethodTypeDesc samMethodType = MethodTypeDesc.of(CD_void, classDesc(List.class));
+        MethodHandleDesc target = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                definition.type(),
+                targetMethod.name(),
+                targetMethod.methodType());
+        MethodTypeDesc metafactoryType = MethodTypeDesc.of(
+                CD_CallSite,
+                CD_MethodHandles_Lookup,
+                CD_String,
+                CD_MethodType,
+                CD_MethodType,
+                CD_MethodHandle,
+                CD_MethodType);
+        DirectMethodHandleDesc metafactory = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC,
+                classDesc(LambdaMetafactory.class),
+                "metafactory",
+                metafactoryType);
+        DynamicCallSiteDesc callSite = DynamicCallSiteDesc.of(
+                metafactory,
+                "build",
+                MethodTypeDesc.of(classDesc(RowValueBuilder.class), classDesc(AccumulatorState.class)),
+                samMethodType,
+                target,
+                samMethodType);
+        return invokeDynamic(callSite, state);
+    }
+
+    private static BytecodeExpression sqlType(Type type)
+    {
+        return boundConstant(type, Type.class);
+    }
+
+    private static BytecodeExpression readValue(Type type, BytecodeExpression block, BytecodeExpression position)
+    {
+        Class<?> javaType = type.getJavaType();
+        if (javaType == boolean.class) {
+            return sqlType(type).invoke("getBoolean", boolean.class, block, position);
+        }
+        if (javaType == long.class) {
+            return sqlType(type).invoke("getLong", long.class, block, position);
+        }
+        if (javaType == double.class) {
+            return sqlType(type).invoke("getDouble", double.class, block, position);
+        }
+        if (javaType == Slice.class) {
+            return sqlType(type).invoke("getSlice", Slice.class, block, position);
+        }
+        return sqlType(type).invoke("getObject", Object.class, block, position);
+    }
+
+    private static Statement writeValue(Type type, BytecodeExpression blockBuilder, BytecodeExpression value)
+    {
+        Class<?> javaType = type.getJavaType();
+        if (javaType == boolean.class) {
+            return sqlType(type).invoke("writeBoolean", void.class, blockBuilder, value.cast(boolean.class));
+        }
+        if (javaType == long.class) {
+            return sqlType(type).invoke("writeLong", void.class, blockBuilder, value.cast(long.class));
+        }
+        if (javaType == double.class) {
+            return sqlType(type).invoke("writeDouble", void.class, blockBuilder, value.cast(double.class));
+        }
+        if (javaType == Slice.class) {
+            return sqlType(type).invoke("writeSlice", void.class, blockBuilder, value.cast(Slice.class));
+        }
+        return sqlType(type).invoke("writeObject", void.class, blockBuilder, value.cast(Object.class));
     }
 
     private static Method getSetter(Class<?> clazz, StateField field)
@@ -430,116 +559,97 @@ public final class StateCompiler
 
     public static AccumulatorStateFactory<InOut> generateInOutStateFactory(Type type)
     {
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        ClassDefinition singleStateClassDefinition = generateInOutSingleStateClass(type, callSiteBinder);
-        ClassDefinition groupedStateClassDefinition = generateInOutGroupedStateClass(type, callSiteBinder);
+        HiddenClassContext context = hiddenClassContext(InOut.class.getClassLoader());
+        HiddenClass<InOut> singleStateClass = context.define(generateInOutSingleStateClass(type), InOut.class);
+        HiddenClass<InOut> groupedStateClass = context.define(generateInOutGroupedStateClass(type), InOut.class);
 
-        // both class definitions share the binder, so they receive the same class data
-        Class<? extends InOut> singleStateClass = defineHiddenClass(singleStateClassDefinition, InOut.class, callSiteBinder.getClassData());
-        Class<? extends InOut> groupedStateClass = defineHiddenClass(groupedStateClassDefinition, InOut.class, callSiteBinder.getClassData());
-
-        return generateStateFactory(InOut.class, singleStateClass, groupedStateClass);
+        return generateStateFactory(InOut.class, singleStateClass.constructor(), groupedStateClass.constructor(), context);
     }
 
-    private static ClassDefinition generateInOutSingleStateClass(Type type, CallSiteBinder callSiteBinder)
+    private static ClassDefinition generateInOutSingleStateClass(Type type)
     {
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("SingleInOut"),
-                type(Object.class),
-                type(InOut.class),
-                type(InternalDataAccessor.class));
+        ClassDefinition definition = generatedClass("SingleInOut")
+                .addInterface(InOut.class)
+                .addInterface(InternalDataAccessor.class);
 
         estimatedSize(definition);
 
         // Generate constructor
-        MethodDefinition constructor = definition.declareConstructor(a(PUBLIC));
-
-        constructor.getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class);
+        MethodDefinition constructor = definition.constructor().access(PUBLIC);
+        constructor.body().invokeSuperConstructor();
 
         // Generate fields
-        FieldDefinition valueField = definition.declareField(a(PRIVATE), "value", inOutGetterReturnType(type));
-        Function<Scope, BytecodeExpression> valueGetter = scope -> scope.getThis().getField(valueField);
+        FieldDefinition valueField = definition.field("value", inOutGetterReturnType(type)).access(PRIVATE).build();
+        Function<Variable, BytecodeExpression> valueGetter = thisVariable -> thisVariable.getField(valueField);
 
         Optional<FieldDefinition> nullField;
-        Function<Scope, BytecodeExpression> nullGetter;
+        Function<Variable, BytecodeExpression> nullGetter;
         if (type.getJavaType().isPrimitive()) {
-            nullField = Optional.of(definition.declareField(a(PRIVATE), "valueIdNull", boolean.class));
-            constructor.getBody().append(constructor.getThis().setField(nullField.get(), constantTrue()));
-            nullGetter = scope -> scope.getThis().getField(nullField.get());
+            nullField = Optional.of(definition.field("valueIdNull", boolean.class).access(PRIVATE).build());
+            constructor.body().append(constructor.thisVariable().setField(nullField.get(), constantTrue()));
+            nullGetter = thisVariable -> thisVariable.getField(nullField.get());
         }
         else {
             nullField = Optional.empty();
-            nullGetter = scope -> isNull(valueGetter.apply(scope));
+            nullGetter = thisVariable -> valueGetter.apply(thisVariable).isNull();
         }
 
-        constructor.getBody()
-                .ret();
+        constructor.body().ret();
 
         inOutSingleCopy(definition, valueField, nullField);
 
-        Function<Scope, BytecodeNode> setNullGenerator = scope -> {
-            Variable thisVariable = scope.getThis();
-            BytecodeBlock bytecodeBlock = new BytecodeBlock();
-            nullField.ifPresent(field -> bytecodeBlock.append(thisVariable.setField(field, constantTrue())));
-            bytecodeBlock.append(thisVariable.setField(valueField, defaultValue(valueField.getType())));
-            return bytecodeBlock;
+        Function<Variable, Statement> setNullGenerator = thisVariable -> {
+            CodeBlock.Builder body = CodeBlock.blockBuilder();
+            nullField.ifPresent(field -> body.append(thisVariable.setField(field, constantTrue())));
+            body.append(thisVariable.setField(valueField, defaultValue(valueField.type())));
+            return body.build();
         };
 
-        BiFunction<Scope, BytecodeExpression, BytecodeNode> setValueGenerator = (scope, value) -> {
-            Variable thisVariable = scope.getThis();
-            BytecodeBlock bytecodeBlock = new BytecodeBlock();
-            nullField.ifPresent(field -> bytecodeBlock.append(thisVariable.setField(field, constantFalse())));
-            bytecodeBlock.append(thisVariable.setField(valueField, value));
-            return bytecodeBlock;
+        BiFunction<Variable, BytecodeExpression, Statement> setValueGenerator = (thisVariable, value) -> {
+            CodeBlock.Builder body = CodeBlock.blockBuilder();
+            nullField.ifPresent(field -> body.append(thisVariable.setField(field, constantFalse())));
+            body.append(thisVariable.setField(valueField, value));
+            return body.build();
         };
 
-        generateInOutMethods(type, definition, valueGetter, nullGetter, setNullGenerator, setValueGenerator, callSiteBinder);
+        generateInOutMethods(type, definition, valueGetter, nullGetter, setNullGenerator, setValueGenerator);
         return definition;
     }
 
-    private static ClassDefinition generateInOutGroupedStateClass(Type type, CallSiteBinder callSiteBinder)
+    private static ClassDefinition generateInOutGroupedStateClass(Type type)
     {
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("GroupedInOut"), // todo add type
-                type(Object.class),
-                type(InOut.class),
-                type(GroupedAccumulatorState.class),
-                type(InternalDataAccessor.class));
+        ClassDefinition definition = generatedClass("GroupedInOut") // todo add type
+                .addInterface(InOut.class)
+                .addInterface(GroupedAccumulatorState.class)
+                .addInterface(InternalDataAccessor.class);
 
-        MethodDefinition constructor = definition.declareConstructor(a(PUBLIC));
-        constructor.getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class);
+        MethodDefinition constructor = definition.constructor().access(PUBLIC);
+        constructor.body().invokeSuperConstructor();
 
         ImmutableList.Builder<FieldDefinition> fieldDefinitions = ImmutableList.builder();
-        FieldDefinition groupIdField = definition.declareField(a(PRIVATE), "groupId", int.class);
+        FieldDefinition groupIdField = definition.field("groupId", int.class).access(PRIVATE).build();
         Class<?> bigArrayType = getBigArrayType(type.getJavaType());
         Class<?> valueElementType = bigArrayElementType(bigArrayType);
-        FieldDefinition valueField = definition.declareField(a(PRIVATE, FINAL), "value", bigArrayType);
+        FieldDefinition valueField = definition.field("value", bigArrayType).access(PRIVATE, FINAL).build();
         fieldDefinitions.add(valueField);
-        constructor.getBody().append(constructor.getThis().setField(valueField, newInstance(valueField.getType())));
-        Function<Scope, BytecodeExpression> valueGetter = scope -> scope.getThis().getField(valueField).invoke("get", valueElementType, scope.getThis().getField(groupIdField).cast(long.class));
+        constructor.body().append(constructor.thisVariable().setField(valueField, newInstance(bigArrayType)));
+        Function<Variable, BytecodeExpression> valueGetter = thisVariable -> thisVariable.getField(valueField).invoke("get", valueElementType, thisVariable.getField(groupIdField).cast(long.class));
 
         Optional<FieldDefinition> nullField;
-        Function<Scope, BytecodeExpression> nullGetter;
+        Function<Variable, BytecodeExpression> nullGetter;
         if (type.getJavaType().isPrimitive()) {
-            FieldDefinition valueIdNullDefinition = definition.declareField(a(PRIVATE, FINAL), "valueIdNull", BooleanBigArray.class);
+            FieldDefinition valueIdNullDefinition = definition.field("valueIdNull", BooleanBigArray.class).access(PRIVATE, FINAL).build();
             nullField = Optional.of(valueIdNullDefinition);
             fieldDefinitions.add(valueIdNullDefinition);
-            constructor.getBody().append(constructor.getThis().setField(nullField.get(), newInstance(BooleanBigArray.class, constantTrue())));
-            nullGetter = scope -> scope.getThis().getField(nullField.get()).invoke("get", boolean.class, scope.getThis().getField(groupIdField).cast(long.class));
+            constructor.body().append(constructor.thisVariable().setField(nullField.get(), newInstance(BooleanBigArray.class, constantTrue())));
+            nullGetter = thisVariable -> thisVariable.getField(nullField.get()).invoke("get", boolean.class, thisVariable.getField(groupIdField).cast(long.class));
         }
         else {
             nullField = Optional.empty();
-            nullGetter = scope -> isNull(valueGetter.apply(scope));
+            nullGetter = thisVariable -> valueGetter.apply(thisVariable).isNull();
         }
 
-        constructor.getBody()
-                .ret();
+        constructor.body().ret();
 
         // Generate getEstimatedSize
         estimatedSize(definition, fieldDefinitions.build());
@@ -548,22 +658,20 @@ public final class StateCompiler
         inOutGroupedEnsureCapacity(definition, valueField, nullField);
         inOutGroupedCopy(definition, valueField, nullField);
 
-        Function<Scope, BytecodeNode> setNullGenerator = scope -> {
-            Variable thisVariable = scope.getThis();
-            BytecodeBlock bytecodeBlock = new BytecodeBlock();
-            nullField.ifPresent(field -> bytecodeBlock.append(thisVariable.getField(field).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), constantTrue())));
-            bytecodeBlock.append(thisVariable.getField(valueField).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), defaultValue(valueElementType)));
-            return bytecodeBlock;
+        Function<Variable, Statement> setNullGenerator = thisVariable -> {
+            CodeBlock.Builder body = CodeBlock.blockBuilder();
+            nullField.ifPresent(field -> body.append(thisVariable.getField(field).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), constantTrue())));
+            body.append(thisVariable.getField(valueField).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), defaultValue(valueElementType)));
+            return body.build();
         };
-        BiFunction<Scope, BytecodeExpression, BytecodeNode> setValueGenerator = (scope, value) -> {
-            Variable thisVariable = scope.getThis();
-            BytecodeBlock bytecodeBlock = new BytecodeBlock();
-            nullField.ifPresent(field -> bytecodeBlock.append(thisVariable.getField(field).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), constantFalse())));
-            bytecodeBlock.append(thisVariable.getField(valueField).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), value.cast(valueElementType)));
-            return bytecodeBlock;
+        BiFunction<Variable, BytecodeExpression, Statement> setValueGenerator = (thisVariable, value) -> {
+            CodeBlock.Builder body = CodeBlock.blockBuilder();
+            nullField.ifPresent(field -> body.append(thisVariable.getField(field).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), constantFalse())));
+            body.append(thisVariable.getField(valueField).invoke("set", void.class, thisVariable.getField(groupIdField).cast(long.class), value.cast(valueElementType)));
+            return body.build();
         };
 
-        generateInOutMethods(type, definition, valueGetter, nullGetter, setNullGenerator, setValueGenerator, callSiteBinder);
+        generateInOutMethods(type, definition, valueGetter, nullGetter, setNullGenerator, setValueGenerator);
 
         return definition;
     }
@@ -571,18 +679,15 @@ public final class StateCompiler
     private static void generateInOutMethods(
             Type type,
             ClassDefinition definition,
-            Function<Scope, BytecodeExpression> valueGetter,
-            Function<Scope, BytecodeExpression> nullGetter,
-            Function<Scope, BytecodeNode> setNullGenerator,
-            BiFunction<Scope, BytecodeExpression, BytecodeNode> setValueGenerator,
-            CallSiteBinder callSiteBinder)
+            Function<Variable, BytecodeExpression> valueGetter,
+            Function<Variable, BytecodeExpression> nullGetter,
+            Function<Variable, Statement> setNullGenerator,
+            BiFunction<Variable, BytecodeExpression, Statement> setValueGenerator)
     {
-        SqlTypeBytecodeExpression sqlType = constantType(callSiteBinder, type);
-
-        generateInOutGetType(definition, sqlType);
+        generateInOutGetType(definition, type);
         generateInOutIsNull(definition, nullGetter);
-        generateInOutGetBlockBuilder(definition, sqlType, valueGetter);
-        generateInOutSetBlockPosition(definition, sqlType, setNullGenerator, setValueGenerator);
+        generateInOutGetBlockBuilder(definition, type, valueGetter);
+        generateInOutSetBlockPosition(definition, type, setNullGenerator, setValueGenerator);
         generateInOutSetInOut(definition, type, setNullGenerator, setValueGenerator);
         generateInOutGetValue(definition, type, valueGetter);
     }
@@ -592,57 +697,57 @@ public final class StateCompiler
         FieldDefinition instanceSize = generateInstanceSize(definition);
 
         // Add getter for class size
-        definition.declareMethod(a(PUBLIC), "getEstimatedSize", type(long.class))
-                .getBody()
-                .getStaticField(instanceSize)
-                .retLong();
+        definition.method("getEstimatedSize", long.class)
+                .access(PUBLIC)
+                .body()
+                .ret(getStatic(instanceSize));
     }
 
     private static void estimatedSize(ClassDefinition definition, List<FieldDefinition> fieldDefinitions)
     {
         FieldDefinition instanceSize = generateInstanceSize(definition);
 
-        MethodDefinition getEstimatedSize = definition.declareMethod(a(PUBLIC), "getEstimatedSize", type(long.class));
-        BytecodeBlock body = getEstimatedSize.getBody();
-        Variable size = getEstimatedSize.getScope().declareVariable("size", body, getStatic(instanceSize));
+        MethodDefinition getEstimatedSize = definition.method("getEstimatedSize", long.class).access(PUBLIC);
+        CodeBlock.Builder body = getEstimatedSize.body();
+        Variable size = body.declare("size", getStatic(instanceSize));
 
         // add field to size
         for (FieldDefinition field : fieldDefinitions) {
-            body.append(size.set(add(size, getEstimatedSize.getThis().getField(field).invoke("sizeOf", long.class))));
+            body.append(size.set(size.add(getEstimatedSize.thisVariable().getField(field).invoke("sizeOf", long.class))));
         }
 
         // return size
-        body.append(size.ret());
+        body.ret(size);
     }
 
     private static void inOutSingleCopy(ClassDefinition definition, FieldDefinition valueField, Optional<FieldDefinition> nullField)
     {
-        MethodDefinition copy = definition.declareMethod(a(PUBLIC), "copy", type(AccumulatorState.class));
-        Variable thisVariable = copy.getThis();
-        BytecodeBlock body = copy.getBody();
+        MethodDefinition copy = definition.method("copy", AccumulatorState.class).access(PUBLIC);
+        Variable thisVariable = copy.thisVariable();
+        CodeBlock.Builder body = copy.body();
 
-        Variable copyVariable = copy.getScope().declareVariable(definition.getType(), "copy");
-        body.append(copyVariable.set(newInstance(definition.getType())));
+        Variable copyVariable = body.declare(definition.type(), "copy");
+        body.append(copyVariable.set(newInstance(definition.type(), MethodTypeDesc.of(CD_void))));
         body.append(copyVariable.setField(valueField, thisVariable.getField(valueField)));
         nullField.ifPresent(field -> body.append(copyVariable.setField(field, thisVariable.getField(field))));
-        body.append(copyVariable.ret());
+        body.ret(copyVariable);
     }
 
     private static void inOutGroupedSetGroupId(ClassDefinition definition, FieldDefinition groupIdField)
     {
         Parameter groupIdArg = arg("groupId", int.class);
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "setGroupId", type(void.class), groupIdArg);
-        method.getBody()
-                .append(method.getThis().setField(groupIdField, groupIdArg))
+        MethodDefinition method = definition.method("setGroupId", void.class, groupIdArg).access(PUBLIC);
+        method.body()
+                .append(method.thisVariable().setField(groupIdField, groupIdArg))
                 .ret();
     }
 
     private static void inOutGroupedEnsureCapacity(ClassDefinition definition, FieldDefinition valueField, Optional<FieldDefinition> nullField)
     {
         Parameter size = arg("size", int.class);
-        MethodDefinition method = definition.declareMethod(a(PUBLIC), "ensureCapacity", type(void.class), size);
-        Variable thisVariable = method.getThis();
-        BytecodeBlock body = method.getBody();
+        MethodDefinition method = definition.method("ensureCapacity", void.class, size).access(PUBLIC);
+        Variable thisVariable = method.thisVariable();
+        CodeBlock.Builder body = method.body();
 
         body.append(thisVariable.getField(valueField).invoke("ensureCapacity", void.class, size.cast(long.class)));
         nullField.ifPresent(field -> body.append(thisVariable.getField(field).invoke("ensureCapacity", void.class, size.cast(long.class))));
@@ -651,18 +756,18 @@ public final class StateCompiler
 
     private static void inOutGroupedCopy(ClassDefinition definition, FieldDefinition valueField, Optional<FieldDefinition> nullField)
     {
-        MethodDefinition copy = definition.declareMethod(a(PUBLIC), "copy", type(AccumulatorState.class));
-        Variable thisVariable = copy.getThis();
-        BytecodeBlock body = copy.getBody();
+        MethodDefinition copy = definition.method("copy", AccumulatorState.class).access(PUBLIC);
+        Variable thisVariable = copy.thisVariable();
+        CodeBlock.Builder body = copy.body();
 
-        Variable copyVariable = copy.getScope().declareVariable(definition.getType(), "copy");
-        body.append(copyVariable.set(newInstance(definition.getType())));
+        Variable copyVariable = body.declare(definition.type(), "copy");
+        body.append(copyVariable.set(newInstance(definition.type(), MethodTypeDesc.of(CD_void))));
         copyBigArray(body, thisVariable, copyVariable, valueField);
         nullField.ifPresent(field -> copyBigArray(body, thisVariable, copyVariable, field));
-        body.append(copyVariable.ret());
+        body.ret(copyVariable);
     }
 
-    private static void copyBigArray(BytecodeBlock body, Variable source, Variable destination, FieldDefinition bigArrayField)
+    private static void copyBigArray(CodeBlock.Builder body, Variable source, Variable destination, FieldDefinition bigArrayField)
     {
         body.append(destination.getField(bigArrayField).invoke("ensureCapacity", void.class, source.getField(bigArrayField).invoke("getCapacity", long.class)));
         body.append(source.getField(bigArrayField).invoke(
@@ -674,72 +779,78 @@ public final class StateCompiler
                 source.getField(bigArrayField).invoke("getCapacity", long.class)));
     }
 
-    private static void generateInOutGetType(ClassDefinition definition, SqlTypeBytecodeExpression sqlType)
+    private static void generateInOutGetType(ClassDefinition definition, Type type)
     {
-        definition.declareMethod(a(PUBLIC), "getType", type(Type.class))
-                .getBody()
-                .append(sqlType.ret());
+        definition.method("getType", Type.class)
+                .access(PUBLIC)
+                .body()
+                .ret(sqlType(type));
     }
 
-    private static void generateInOutIsNull(ClassDefinition definition, Function<Scope, BytecodeExpression> nullGetter)
+    private static void generateInOutIsNull(ClassDefinition definition, Function<Variable, BytecodeExpression> nullGetter)
     {
-        MethodDefinition isNullMethod = definition.declareMethod(a(PUBLIC), "isNull", type(boolean.class));
-        isNullMethod.getBody().append(nullGetter.apply(isNullMethod.getScope()).ret());
+        MethodDefinition isNullMethod = definition.method("isNull", boolean.class).access(PUBLIC);
+        isNullMethod.body().ret(nullGetter.apply(isNullMethod.thisVariable()));
     }
 
-    private static void generateInOutGetBlockBuilder(ClassDefinition definition, SqlTypeBytecodeExpression sqlType, Function<Scope, BytecodeExpression> valueGetter)
+    private static void generateInOutGetBlockBuilder(ClassDefinition definition, Type type, Function<Variable, BytecodeExpression> valueGetter)
     {
         Parameter blockBuilderArg = arg("blockBuilder", BlockBuilder.class);
-        MethodDefinition getBlockBuilderMethod = definition.declareMethod(a(PUBLIC), "get", type(void.class), blockBuilderArg);
-        Variable thisVariable = getBlockBuilderMethod.getThis();
-        BytecodeBlock body = getBlockBuilderMethod.getBody();
+        MethodDefinition getBlockBuilderMethod = definition.method("get", void.class, blockBuilderArg).access(PUBLIC);
+        Variable thisVariable = getBlockBuilderMethod.thisVariable();
+        CodeBlock.Builder body = getBlockBuilderMethod.body();
 
-        body.append(new IfStatement()
+        body.append(IfStatement.builder()
                 .condition(thisVariable.invoke("isNull", boolean.class))
-                .ifTrue(blockBuilderArg.invoke("appendNull", BlockBuilder.class).pop())
-                .ifFalse(sqlType.writeValue(blockBuilderArg, valueGetter.apply(getBlockBuilderMethod.getScope()))));
+                .then(blockBuilderArg.invoke("appendNull", BlockBuilder.class).pop())
+                .otherwise(writeValue(type, blockBuilderArg, valueGetter.apply(thisVariable)))
+                .build());
         body.ret();
     }
 
     private static void generateInOutSetBlockPosition(
             ClassDefinition definition,
-            SqlTypeBytecodeExpression sqlType,
-            Function<Scope, BytecodeNode> setNullGenerator,
-            BiFunction<Scope, BytecodeExpression, BytecodeNode> setValueGenerator)
+            Type type,
+            Function<Variable, Statement> setNullGenerator,
+            BiFunction<Variable, BytecodeExpression, Statement> setValueGenerator)
     {
         Parameter blockArg = arg("block", Block.class);
         Parameter positionArg = arg("position", int.class);
-        MethodDefinition setBlockBuilderMethod = definition.declareMethod(a(PUBLIC), "set", type(void.class), blockArg, positionArg);
-        BytecodeBlock body = setBlockBuilderMethod.getBody();
+        MethodDefinition setBlockBuilderMethod = definition.method("set", void.class, blockArg, positionArg).access(PUBLIC);
+        Variable thisVariable = setBlockBuilderMethod.thisVariable();
+        CodeBlock.Builder body = setBlockBuilderMethod.body();
 
-        body.append(new IfStatement()
+        body.append(IfStatement.builder()
                 .condition(blockArg.invoke("isNull", boolean.class, positionArg))
-                .ifTrue(setNullGenerator.apply(setBlockBuilderMethod.getScope()))
-                .ifFalse(setValueGenerator.apply(setBlockBuilderMethod.getScope(), sqlType.getValue(blockArg, positionArg))));
+                .then(setNullGenerator.apply(thisVariable))
+                .otherwise(setValueGenerator.apply(thisVariable, readValue(type, blockArg, positionArg).cast(inOutGetterReturnType(type))))
+                .build());
         body.ret();
     }
 
     private static void generateInOutSetInOut(
             ClassDefinition definition,
             Type type,
-            Function<Scope, BytecodeNode> setNullGenerator,
-            BiFunction<Scope, BytecodeExpression, BytecodeNode> setValueGenerator)
+            Function<Variable, Statement> setNullGenerator,
+            BiFunction<Variable, BytecodeExpression, Statement> setValueGenerator)
     {
         Parameter otherState = arg("otherState", InOut.class);
-        MethodDefinition setter = definition.declareMethod(a(PUBLIC), "set", type(void.class), otherState);
-        BytecodeBlock body = setter.getBody();
+        MethodDefinition setter = definition.method("set", void.class, otherState).access(PUBLIC);
+        Variable thisVariable = setter.thisVariable();
+        CodeBlock.Builder body = setter.body();
 
-        body.append(new IfStatement()
+        body.append(IfStatement.builder()
                 .condition(otherState.invoke("isNull", boolean.class))
-                .ifTrue(setNullGenerator.apply(setter.getScope()))
-                .ifFalse(setValueGenerator.apply(setter.getScope(), otherState.cast(InternalDataAccessor.class).invoke(inOutGetterName(type), inOutGetterReturnType(type)))));
+                .then(setNullGenerator.apply(thisVariable))
+                .otherwise(setValueGenerator.apply(thisVariable, otherState.cast(InternalDataAccessor.class).invoke(inOutGetterName(type), inOutGetterReturnType(type))))
+                .build());
         body.ret();
     }
 
-    private static void generateInOutGetValue(ClassDefinition definition, Type type, Function<Scope, BytecodeExpression> valueGetter)
+    private static void generateInOutGetValue(ClassDefinition definition, Type type, Function<Variable, BytecodeExpression> valueGetter)
     {
-        MethodDefinition getter = definition.declareMethod(a(PUBLIC), inOutGetterName(type), type(inOutGetterReturnType(type)));
-        getter.getBody().append(valueGetter.apply(getter.getScope()).ret());
+        MethodDefinition getter = definition.method(inOutGetterName(type), inOutGetterReturnType(type)).access(PUBLIC);
+        getter.body().ret(valueGetter.apply(getter.thisVariable()).cast(inOutGetterReturnType(type)));
     }
 
     private static Class<?> inOutGetterReturnType(Type type)
@@ -791,45 +902,40 @@ public final class StateCompiler
             }
         }
 
-        Class<? extends T> singleStateClass = generateSingleStateClass(clazz, fieldTypes);
-        Class<? extends T> groupedStateClass = generateGroupedStateClass(clazz, fieldTypes);
+        HiddenClassContext context = hiddenClassContext(clazz.getClassLoader());
+        HiddenClass<T> singleStateClass = context.define(generateSingleStateClass(clazz, fieldTypes), clazz);
+        HiddenClass<T> groupedStateClass = context.define(generateGroupedStateClass(clazz, fieldTypes), clazz);
 
-        return generateStateFactory(clazz, singleStateClass, groupedStateClass);
+        return generateStateFactory(clazz, singleStateClass.constructor(), groupedStateClass.constructor(), context);
     }
 
     private static <T extends AccumulatorState> AccumulatorStateFactory<T> generateStateFactory(
             Class<T> clazz,
-            Class<? extends T> singleStateClass,
-            Class<? extends T> groupedStateClass)
+            MethodHandle singleStateConstructor,
+            MethodHandle groupedStateConstructor,
+            HiddenClassContext context)
     {
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(clazz.getSimpleName() + "Factory"),
-                type(Object.class),
-                type(AccumulatorStateFactory.class));
+        ClassDefinition definition = generatedClass(clazz.getSimpleName() + "Factory")
+                .addInterface(AccumulatorStateFactory.class);
 
         // Generate constructor
-        definition.declareDefaultConstructor(a(PUBLIC));
+        definition.defaultConstructor().access(PUBLIC);
 
-        // The state classes are hidden and cannot be instantiated by name, so the factory
-        // invokes their constructor handles bound as class data constants
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
+        // Generate single state creation method
+        BoundMethodHandle singleConstructor = boundMethodHandle(singleStateConstructor);
+        definition.method("createSingleState", AccumulatorState.class)
+                .access(PUBLIC)
+                .body()
+                .ret(singleConstructor.invoke());
 
-        MethodHandle singleStateConstructor = constructorMethodHandle(singleStateClass).asType(methodType(AccumulatorState.class));
-        definition.declareMethod(a(PUBLIC), "createSingleState", type(AccumulatorState.class))
-                .getBody()
-                .append(loadConstant(callSiteBinder, singleStateConstructor, MethodHandle.class)
-                        .invoke("invokeExact", AccumulatorState.class)
-                        .ret());
+        // Generate grouped state creation method
+        BoundMethodHandle groupedConstructor = boundMethodHandle(groupedStateConstructor);
+        definition.method("createGroupedState", AccumulatorState.class)
+                .access(PUBLIC)
+                .body()
+                .ret(groupedConstructor.invoke());
 
-        MethodHandle groupedStateConstructor = constructorMethodHandle(groupedStateClass).asType(methodType(AccumulatorState.class));
-        definition.declareMethod(a(PUBLIC), "createGroupedState", type(AccumulatorState.class))
-                .getBody()
-                .append(loadConstant(callSiteBinder, groupedStateConstructor, MethodHandle.class)
-                        .invoke("invokeExact", AccumulatorState.class)
-                        .ret());
-
-        Class<?> factoryClass = defineHiddenClass(definition, AccumulatorStateFactory.class, callSiteBinder.getClassData());
+        Class<? extends AccumulatorStateFactory> factoryClass = context.define(definition, AccumulatorStateFactory.class).type();
         try {
             //noinspection unchecked
             return (AccumulatorStateFactory<T>) factoryClass.getConstructor().newInstance();
@@ -839,28 +945,22 @@ public final class StateCompiler
         }
     }
 
-    private static <T> Class<? extends T> generateSingleStateClass(Class<T> clazz, Map<String, Type> fieldTypes)
+    private static <T> ClassDefinition generateSingleStateClass(Class<T> clazz, Map<String, Type> fieldTypes)
     {
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("Single" + clazz.getSimpleName()),
-                type(Object.class),
-                type(clazz));
+        ClassDefinition definition = generatedClass("Single" + clazz.getSimpleName())
+                .addInterface(clazz);
 
         FieldDefinition instanceSize = generateInstanceSize(definition);
 
         // Add getter for class size
-        definition.declareMethod(a(PUBLIC), "getEstimatedSize", type(long.class))
-                .getBody()
-                .getStaticField(instanceSize)
-                .retLong();
+        definition.method("getEstimatedSize", long.class)
+                .access(PUBLIC)
+                .body()
+                .ret(getStatic(instanceSize));
 
         // Generate constructor
-        MethodDefinition constructor = definition.declareConstructor(a(PUBLIC));
-
-        constructor.getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class);
+        MethodDefinition constructor = definition.constructor().access(PUBLIC);
+        constructor.body().invokeSuperConstructor();
 
         // Generate fields
         List<StateField> fields = enumerateFields(clazz, fieldTypes);
@@ -869,28 +969,26 @@ public final class StateCompiler
             fieldDefinitions.add(generateField(definition, constructor, field));
         }
 
-        constructor.getBody()
-                .ret();
+        constructor.body().ret();
 
         generateCopy(definition, fields, fieldDefinitions);
 
-        // the state class implements the plugin-defined state interface
-        return defineHiddenClass(definition, clazz, clazz, ImmutableList.of());
+        return definition;
     }
 
     private static void generateCopy(ClassDefinition definition, List<StateField> fields, List<FieldDefinition> fieldDefinitions)
     {
-        MethodDefinition copy = definition.declareMethod(a(PUBLIC), "copy", type(AccumulatorState.class));
-        Variable thisVariable = copy.getThis();
-        BytecodeBlock body = copy.getBody();
+        MethodDefinition copy = definition.method("copy", AccumulatorState.class).access(PUBLIC);
+        Variable thisVariable = copy.thisVariable();
+        CodeBlock.Builder body = copy.body();
 
         List<BytecodeExpression> fieldCopyExpressions = new ArrayList<>();
         for (int i = 0; i < fields.size(); i++) {
             Optional<BytecodeExpression> fieldCopy = copyField(thisVariable, fieldDefinitions.get(i), fields.get(i).getType());
             if (fieldCopy.isEmpty()) {
-                body
-                        .append(newInstance(UnsupportedOperationException.class, constantString(format("copy not supported for %s (cannot copy field of type %s)", definition.getName(), fields.get(i).getType()))))
-                        .throwObject();
+                body.throwObject(newInstance(
+                        UnsupportedOperationException.class,
+                        constantString(format("copy not supported for %s (cannot copy field of type %s)", definition.type().displayName(), fields.get(i).getType()))));
 
                 return;
             }
@@ -898,8 +996,8 @@ public final class StateCompiler
             fieldCopyExpressions.add(fieldCopy.get());
         }
 
-        Variable instanceCopy = copy.getScope().declareVariable(definition.getType(), "instanceCopy");
-        body.append(instanceCopy.set(newInstance(definition.getType())));
+        Variable instanceCopy = body.declare(definition.type(), "instanceCopy");
+        body.append(instanceCopy.set(newInstance(definition.type(), MethodTypeDesc.of(CD_void))));
 
         for (int i = 0; i < fieldDefinitions.size(); i++) {
             FieldDefinition fieldDefinition = fieldDefinitions.get(i);
@@ -909,14 +1007,15 @@ public final class StateCompiler
                 body.append(instanceCopy.setField(fieldDefinition, fieldCopyExpressions.get(i)));
             }
             else {
-                body.append(new IfStatement("if field value is null")
-                        .condition(isNull(thisVariable.getField(fieldDefinition)))
-                        .ifTrue(instanceCopy.setField(fieldDefinition, thisVariable.getField(fieldDefinition)))
-                        .ifFalse(instanceCopy.setField(fieldDefinition, fieldCopyExpressions.get(i))));
+                body.append(IfStatement.builder()
+                        .description("if field value is null")
+                        .condition(thisVariable.getField(fieldDefinition).isNull())
+                        .then(instanceCopy.setField(fieldDefinition, thisVariable.getField(fieldDefinition)))
+                        .otherwise(instanceCopy.setField(fieldDefinition, fieldCopyExpressions.get(i)))
+                        .build());
             }
         }
-        copy.getBody()
-                .append(instanceCopy.ret());
+        body.ret(instanceCopy);
     }
 
     private static Optional<BytecodeExpression> copyField(Variable thisVariable, FieldDefinition fieldDefinition, Class<?> type)
@@ -935,102 +1034,96 @@ public final class StateCompiler
     private static FieldDefinition generateInstanceSize(ClassDefinition definition)
     {
         // Store instance size in static field
-        FieldDefinition instanceSize = definition.declareField(a(PRIVATE, STATIC, FINAL), "INSTANCE_SIZE", long.class);
-        definition.getClassInitializer()
-                .getBody()
-                .append(setStatic(instanceSize, invokeStatic(SizeOf.class, "instanceSize", int.class, constantClass(definition.getType())).cast(long.class)));
+        FieldDefinition instanceSize = definition.field("INSTANCE_SIZE", long.class).access(PRIVATE, STATIC, FINAL).build();
+        definition.classInitializer()
+                .body()
+                .append(setStatic(instanceSize, invokeStatic(SizeOf.class, "instanceSize", int.class, constantClass(definition.type())).cast(long.class)));
         return instanceSize;
     }
 
-    private static <T> Class<? extends T> generateGroupedStateClass(Class<T> clazz, Map<String, Type> fieldTypes)
+    private static <T> ClassDefinition generateGroupedStateClass(Class<T> clazz, Map<String, Type> fieldTypes)
     {
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("Grouped" + clazz.getSimpleName()),
-                type(AbstractGroupedAccumulatorState.class),
-                type(clazz));
+        ClassDefinition definition = generatedClass("Grouped" + clazz.getSimpleName())
+                .superClass(AbstractGroupedAccumulatorState.class)
+                .addInterface(clazz);
 
         List<StateField> fields = enumerateFields(clazz, fieldTypes);
 
         // Create constructor
-        MethodDefinition constructor = definition.declareConstructor(a(PUBLIC));
-        constructor.getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(AbstractGroupedAccumulatorState.class);
+        MethodDefinition constructor = definition.constructor().access(PUBLIC);
+        constructor.body().invokeSuperConstructor();
 
         // Create ensureCapacity
-        MethodDefinition ensureCapacity = definition.declareMethod(a(PUBLIC), "ensureCapacity", type(void.class), arg("size", int.class));
+        Parameter size = arg("size", int.class);
+        MethodDefinition ensureCapacity = definition.method("ensureCapacity", void.class, size).access(PUBLIC);
 
         // Generate fields, constructor, and ensureCapacity
         List<FieldDefinition> fieldDefinitions = new ArrayList<>();
         for (StateField field : fields) {
-            fieldDefinitions.add(generateGroupedField(definition, constructor, ensureCapacity, field));
+            fieldDefinitions.add(generateGroupedField(definition, constructor, ensureCapacity, size, field));
         }
 
-        constructor.getBody().ret();
-        ensureCapacity.getBody().ret();
+        constructor.body().ret();
+        ensureCapacity.body().ret();
 
         // Generate getEstimatedSize
         estimatedSize(definition, fieldDefinitions);
 
-        // the state class implements the plugin-defined state interface
-        return defineHiddenClass(definition, clazz, clazz, ImmutableList.of());
+        return definition;
     }
 
     private static FieldDefinition generateField(ClassDefinition definition, MethodDefinition constructor, StateField stateField)
     {
-        FieldDefinition field = definition.declareField(a(PRIVATE), UPPER_CAMEL.to(LOWER_CAMEL, stateField.getName()) + "Value", stateField.getType());
+        FieldDefinition field = definition.field(UPPER_CAMEL.to(LOWER_CAMEL, stateField.getName()) + "Value", stateField.getType()).access(PRIVATE).build();
 
         // Generate getter
-        MethodDefinition getter = definition.declareMethod(a(PUBLIC), stateField.getGetterName(), type(stateField.getType()));
-        getter.getBody()
-                .append(getter.getThis().getField(field).ret());
+        MethodDefinition getter = definition.method(stateField.getGetterName(), stateField.getType()).access(PUBLIC);
+        getter.body().ret(getter.thisVariable().getField(field));
 
         // Generate setter
         Parameter value = arg("value", stateField.getType());
-        MethodDefinition setter = definition.declareMethod(a(PUBLIC), stateField.getSetterName(), type(void.class), value);
-        setter.getBody()
-                .append(setter.getThis().setField(field, value))
+        MethodDefinition setter = definition.method(stateField.getSetterName(), void.class, value).access(PUBLIC);
+        setter.body()
+                .append(setter.thisVariable().setField(field, value))
                 .ret();
 
-        constructor.getBody()
-                .append(constructor.getThis().setField(field, stateField.initialValueExpression()));
+        constructor.body()
+                .append(constructor.thisVariable().setField(field, stateField.initialValueExpression()));
 
         return field;
     }
 
-    private static FieldDefinition generateGroupedField(ClassDefinition definition, MethodDefinition constructor, MethodDefinition ensureCapacity, StateField stateField)
+    private static FieldDefinition generateGroupedField(ClassDefinition definition, MethodDefinition constructor, MethodDefinition ensureCapacity, Parameter size, StateField stateField)
     {
         Class<?> bigArrayType = getBigArrayType(stateField.getType());
-        FieldDefinition field = definition.declareField(a(PRIVATE), UPPER_CAMEL.to(LOWER_CAMEL, stateField.getName()) + "Values", bigArrayType);
+        Class<?> elementType = bigArrayElementType(bigArrayType);
+        FieldDefinition field = definition.field(UPPER_CAMEL.to(LOWER_CAMEL, stateField.getName()) + "Values", bigArrayType).access(PRIVATE).build();
 
         // Generate getter
-        MethodDefinition getter = definition.declareMethod(a(PUBLIC), stateField.getGetterName(), type(stateField.getType()));
-        getter.getBody()
-                .append(getter.getThis().getField(field).invoke(
-                                "get",
-                                stateField.getType(),
-                                getter.getThis().invoke("getGroupId", int.class).cast(long.class))
-                        .ret());
+        MethodDefinition getter = definition.method(stateField.getGetterName(), stateField.getType()).access(PUBLIC);
+        getter.body().ret(getter.thisVariable().getField(field).invoke(
+                        "get",
+                        elementType,
+                        getter.thisVariable().invoke("getGroupId", int.class).cast(long.class))
+                .cast(stateField.getType()));
 
         // Generate setter
         Parameter value = arg("value", stateField.getType());
-        MethodDefinition setter = definition.declareMethod(a(PUBLIC), stateField.getSetterName(), type(void.class), value);
-        setter.getBody()
-                .append(setter.getThis().getField(field).invoke(
+        MethodDefinition setter = definition.method(stateField.getSetterName(), void.class, value).access(PUBLIC);
+        setter.body()
+                .append(setter.thisVariable().getField(field).invoke(
                         "set",
                         void.class,
-                        setter.getThis().invoke("getGroupId", int.class).cast(long.class),
-                        value))
+                        setter.thisVariable().invoke("getGroupId", int.class).cast(long.class),
+                        value.cast(elementType)))
                 .ret();
 
-        Scope ensureCapacityScope = ensureCapacity.getScope();
-        ensureCapacity.getBody()
-                .append(ensureCapacity.getThis().getField(field).invoke("ensureCapacity", void.class, ensureCapacityScope.getVariable("size").cast(long.class)));
+        ensureCapacity.body()
+                .append(ensureCapacity.thisVariable().getField(field).invoke("ensureCapacity", void.class, size.cast(long.class)));
 
         // Initialize field in constructor
-        constructor.getBody()
-                .append(constructor.getThis().setField(field, newInstance(field.getType(), stateField.initialValueExpression())));
+        constructor.body()
+                .append(constructor.thisVariable().setField(field, newInstance(bigArrayType, stateField.initialValueExpression())));
 
         return field;
     }

@@ -14,12 +14,11 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.DynamicClassLoader;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.operator.aggregation.state.StateCompiler;
 import io.trino.operator.window.InternalWindowIndex;
-import io.trino.server.PluginManager;
+import io.trino.server.PluginClassLoader;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -35,9 +34,10 @@ import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.RealType;
 import io.trino.spi.type.TimestampType;
-import io.trino.sql.gen.IsolatedClass;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
 import java.util.Optional;
 
@@ -81,16 +81,11 @@ public class TestAccumulatorCompiler
         TimestampType parameterType = TimestampType.TIMESTAMP_NANOS;
         assertThat(parameterType.getJavaType()).isEqualTo(LongTimestamp.class);
 
-        ClassLoader pluginClassLoader = PluginManager.createClassLoader("test", ImmutableList.of());
-        DynamicClassLoader classLoader = new DynamicClassLoader(pluginClassLoader);
-        Class<? extends AccumulatorState> stateInterface = IsolatedClass.isolateClass(
-                classLoader,
-                AccumulatorState.class,
-                LongTimestampAggregationState.class,
-                LongTimestampAggregation.class);
+        TestingPluginClassLoader classLoader = new TestingPluginClassLoader();
+        Class<? extends AccumulatorState> stateInterface = classLoader.define(LongTimestampAggregationState.class).asSubclass(AccumulatorState.class);
+        Class<?> aggregation = classLoader.define(LongTimestampAggregation.class);
         assertThat(stateInterface.getCanonicalName()).isEqualTo(LongTimestampAggregationState.class.getCanonicalName());
         assertThat(stateInterface).isNotSameAs(LongTimestampAggregationState.class);
-        Class<?> aggregation = classLoader.loadClass(LongTimestampAggregation.class.getCanonicalName());
         assertThat(aggregation.getCanonicalName()).isEqualTo(LongTimestampAggregation.class.getCanonicalName());
         assertThat(aggregation).isNotSameAs(LongTimestampAggregation.class);
 
@@ -151,6 +146,28 @@ public class TestAccumulatorCompiler
             TIMESTAMP_PICOS.writeObject(builder, new LongTimestamp(i, i));
         }
         return builder.build();
+    }
+
+    private static final class TestingPluginClassLoader
+            extends PluginClassLoader
+    {
+        private TestingPluginClassLoader()
+        {
+            super("test", ImmutableList.of(), TestAccumulatorCompiler.class.getClassLoader(), ImmutableList.of("io.trino.spi."), ImmutableList.of());
+        }
+
+        private Class<?> define(Class<?> sourceClass)
+                throws IOException
+        {
+            String resourceName = sourceClass.getName().replace('.', '/') + ".class";
+            try (InputStream stream = sourceClass.getClassLoader().getResourceAsStream(resourceName)) {
+                if (stream == null) {
+                    throw new IOException("Could not load class resource " + resourceName);
+                }
+                byte[] bytecode = stream.readAllBytes();
+                return defineClass(sourceClass.getName(), bytecode, 0, bytecode.length);
+            }
+        }
     }
 
     private static class TestWindowIndex

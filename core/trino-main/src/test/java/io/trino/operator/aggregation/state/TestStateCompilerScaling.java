@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestStateCompilerScaling
 {
-    private static final int[] FIELD_COUNTS = {1, 8, 64, 256};
+    private static final int[] FIELD_COUNTS = {1, 8, 64, 256, 512};
 
     @Test
     public void testGeometricScalingFloor()

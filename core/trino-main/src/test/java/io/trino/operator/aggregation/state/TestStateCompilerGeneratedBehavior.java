@@ -168,6 +168,8 @@ public class TestStateCompilerGeneratedBehavior
     {
         AccumulatorStateFactory<InOut> factory = StateCompiler.generateInOutStateFactory(BIGINT);
         InOut state = factory.createSingleState();
+        assertThat(factory.getClass().isHidden()).isTrue();
+        assertThat(state.getClass().isHidden()).isTrue();
         assertThat(state.isNull()).isTrue();
 
         state.set(createLongsBlock(11L), 0);
@@ -181,6 +183,7 @@ public class TestStateCompilerGeneratedBehavior
         assertThat(((InternalDataAccessor) state).getLongValue()).isEqualTo(11);
 
         InOut grouped = factory.createGroupedState();
+        assertThat(grouped.getClass().isHidden()).isTrue();
         GroupedAccumulatorState groupedState = (GroupedAccumulatorState) grouped;
         groupedState.ensureCapacity(1025);
         groupedState.setGroupId(0);
@@ -222,7 +225,12 @@ public class TestStateCompilerGeneratedBehavior
         AccumulatorStateFactory<? extends AccumulatorState> factory = StateCompiler.generateStateFactory(stateInterface);
         AccumulatorStateSerializer<? extends AccumulatorState> serializer = StateCompiler.generateStateSerializer(stateInterface);
         AccumulatorState state = factory.createSingleState();
-        assertThat(factory.createGroupedState()).isInstanceOf(GroupedAccumulatorState.class);
+        AccumulatorState groupedState = factory.createGroupedState();
+
+        assertThat(factory.getClass().isHidden()).isTrue();
+        assertThat(serializer.getClass().isHidden()).isTrue();
+        assertThat(state.getClass().isHidden()).isTrue();
+        assertThat(groupedState.getClass().isHidden()).isTrue();
 
         stateInterface.getMethod("setField00000", long.class).invoke(state, 91L);
         assertThat(stateInterface.getMethod("getField00000").invoke(state)).isEqualTo(91L);
@@ -239,6 +247,7 @@ public class TestStateCompilerGeneratedBehavior
     private static void assertGeneratedClass(Class<?> generatedClass, Class<?> implementedInterface, Class<?> superClass)
             throws ReflectiveOperationException
     {
+        assertThat(generatedClass.isHidden()).isTrue();
         assertThat(Modifier.isPublic(generatedClass.getModifiers())).isTrue();
         assertThat(Modifier.isFinal(generatedClass.getModifiers())).isTrue();
         assertThat(implementedInterface).isAssignableFrom(generatedClass);

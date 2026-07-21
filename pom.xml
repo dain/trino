@@ -616,6 +616,12 @@
 
             <dependency>
                 <groupId>io.airlift</groupId>
+                <artifactId>classfile</artifactId>
+                <version>1.0</version>
+            </dependency>
+
+            <dependency>
+                <groupId>io.airlift</groupId>
                 <artifactId>guice</artifactId>
                 <version>${dep.airlift.guice.version}</version>
             </dependency>
