@@ -32,6 +32,21 @@ class TestFlatHashStrategyCompiler
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
 
     @Test
+    void testGeneratedClassShapeAndCacheOwnership()
+    {
+        FlatHashStrategy generated = FlatHashStrategyCompiler.compileFlatHashStrategy(nCopies(2, BIGINT), TYPE_OPERATORS);
+        assertThat(generated.getClass().getPackageName()).isEqualTo("io.trino.$gen");
+        assertThat(generated.getClass().isHidden()).isFalse();
+        assertThat(generated).isInstanceOf(FlatHashStrategy.class);
+
+        FlatHashStrategyCompiler firstCompiler = new FlatHashStrategyCompiler(TYPE_OPERATORS, new NullSafeHashCompiler(TYPE_OPERATORS));
+        FlatHashStrategyCompiler secondCompiler = new FlatHashStrategyCompiler(TYPE_OPERATORS, new NullSafeHashCompiler(TYPE_OPERATORS));
+        assertThat(firstCompiler.getFlatHashStrategy(nCopies(2, BIGINT)))
+                .isSameAs(firstCompiler.getFlatHashStrategy(nCopies(2, BIGINT)))
+                .isNotSameAs(secondCompiler.getFlatHashStrategy(nCopies(2, BIGINT)));
+    }
+
+    @Test
     void test()
     {
         // this will work with 100K columns, but that uses too much memory for the CI
