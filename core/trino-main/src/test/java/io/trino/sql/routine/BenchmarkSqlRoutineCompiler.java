@@ -37,8 +37,10 @@ import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.SESSION;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.compiler;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.incrementRoutine;
+import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.inputIncrementRoutine;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.lambdaCachedRoutine;
 import static io.trino.util.Reflection.constructorMethodHandle;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 
 @State(Scope.Thread)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -48,7 +50,7 @@ import static io.trino.util.Reflection.constructorMethodHandle;
 @Measurement(iterations = 10)
 public class BenchmarkSqlRoutineCompiler
 {
-    @Param({"simple", "control64", "lambdaCached"})
+    @Param({"simple", "control64", "controlInput64", "lambdaCached"})
     private String shape;
 
     private IrRoutine routine;
@@ -56,6 +58,8 @@ public class BenchmarkSqlRoutineCompiler
     private Class<?> generatedClass;
     private MethodHandle constructor;
     private MethodHandle execution;
+    private boolean inputExecution;
+    private long input;
 
     @Setup
     public void setup()
@@ -64,26 +68,26 @@ public class BenchmarkSqlRoutineCompiler
         routine = switch (shape) {
             case "simple" -> incrementRoutine(1);
             case "control64" -> incrementRoutine(64);
+            case "controlInput64" -> inputIncrementRoutine(64);
             case "lambdaCached" -> lambdaCachedRoutine();
             default -> throw new IllegalArgumentException(shape);
         };
         routineCompiler = compiler();
-        generatedClass = routineCompiler.compileClass(routine);
+        generatedClass = routineCompiler.compileClass(SQL_STANDARD, routine);
         constructor = constructorMethodHandle(generatedClass);
         MethodHandle run = Reflection.methodHandle(Arrays.stream(generatedClass.getMethods())
                 .filter(method -> method.getName().equals("run"))
                 .collect(onlyElement()));
         Object instance = constructor.invoke();
         execution = run.bindTo(instance).bindTo(SESSION.toConnectorSession());
-        if (shape.equals("lambdaCached")) {
-            execution = execution.bindTo(7L);
-        }
+        inputExecution = shape.equals("controlInput64") || shape.equals("lambdaCached");
+        input = 1_000;
     }
 
     @Benchmark
     public Class<?> generateDefine()
     {
-        return routineCompiler.compileClass(routine);
+        return routineCompiler.compileClass(SQL_STANDARD, routine);
     }
 
     @Benchmark
@@ -97,6 +101,9 @@ public class BenchmarkSqlRoutineCompiler
     public Object execution()
             throws Throwable
     {
+        if (inputExecution) {
+            return execution.invoke(input++);
+        }
         return execution.invoke();
     }
 
@@ -104,7 +111,7 @@ public class BenchmarkSqlRoutineCompiler
     void testBenchmark()
             throws Throwable
     {
-        for (String shape : new String[] {"simple", "control64", "lambdaCached"}) {
+        for (String shape : new String[] {"simple", "control64", "controlInput64", "lambdaCached"}) {
             this.shape = shape;
             setup();
             generateDefine();

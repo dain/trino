@@ -55,6 +55,7 @@ import static io.trino.sql.routine.SqlRoutinePlanner.variableReferenceName;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static java.util.Objects.requireNonNull;
 
 final class SqlRoutineCompilerTestUtils
@@ -101,6 +102,19 @@ final class SqlRoutineCompilerTestUtils
         return new IrRoutine(BIGINT, ImmutableList.of(), new IrBlock(ImmutableList.of(value), statements));
     }
 
+    static IrRoutine inputIncrementRoutine(int statementCount)
+    {
+        IrVariable input = new IrVariable(0, BIGINT, new Constant(BIGINT, 0L));
+        IrVariable value = new IrVariable(1, BIGINT, reference(input));
+        ResolvedFunction add = operator(ADD, BIGINT, BIGINT);
+        List<IrStatement> statements = new ArrayList<>(statementCount + 1);
+        for (int index = 0; index < statementCount; index++) {
+            statements.add(new IrSet(value, call(add, reference(value), new Constant(BIGINT, 1L))));
+        }
+        statements.add(new io.trino.sql.routine.ir.IrReturn(reference(value)));
+        return new IrRoutine(BIGINT, ImmutableList.of(input), new IrBlock(ImmutableList.of(value), statements));
+    }
+
     static IrRoutine lambdaCachedRoutine()
     {
         return plan(
@@ -140,6 +154,6 @@ final class SqlRoutineCompilerTestUtils
 
     private static ResolvedFunction operator(io.trino.spi.function.OperatorType operator, Type... argumentTypes)
     {
-        return PLANNER_CONTEXT.getMetadata().resolveOperator(operator, ImmutableList.copyOf(argumentTypes));
+        return PLANNER_CONTEXT.getMetadata().resolveOperator(SQL_STANDARD, operator, ImmutableList.copyOf(argumentTypes));
     }
 }

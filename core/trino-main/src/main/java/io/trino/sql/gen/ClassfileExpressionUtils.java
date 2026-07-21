@@ -43,7 +43,7 @@ import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
 import static java.util.Objects.requireNonNull;
 
-final class ClassfileExpressionUtils
+public final class ClassfileExpressionUtils
 {
     private static final CharMatcher DISALLOWED_IDENTIFIER_CHARS = CharMatcher.inRange('a', 'z')
             .or(CharMatcher.inRange('A', 'Z'))
@@ -55,7 +55,7 @@ final class ClassfileExpressionUtils
 
     private ClassfileExpressionUtils() {}
 
-    static BytecodeExpression syntheticExpression(Class<?> type, Function<ExpansionContext, ExpressionPlan> expansion)
+    public static BytecodeExpression syntheticExpression(Class<?> type, Function<ExpansionContext, ExpressionPlan> expansion)
     {
         return syntheticExpression(classDesc(type), expansion);
     }
@@ -131,7 +131,7 @@ final class ClassfileExpressionUtils
         return sqlType.invoke("writeObject", void.class, blockBuilder.cast(BlockBuilder.class), value.cast(Object.class));
     }
 
-    static BytecodeExpression boxIfNecessary(BytecodeExpression value, Class<?> targetType, Variable wasNull)
+    public static BytecodeExpression boxIfNecessary(BytecodeExpression value, Class<?> targetType, Variable wasNull)
     {
         if (!Primitives.isWrapperType(targetType)) {
             return value.cast(targetType);
@@ -150,7 +150,7 @@ final class ClassfileExpressionUtils
         });
     }
 
-    static BytecodeExpression unboxIfNecessary(BytecodeExpression value, Class<?> declaredType, Variable wasNull)
+    public static BytecodeExpression unboxIfNecessary(BytecodeExpression value, Class<?> declaredType, Variable wasNull)
     {
         Class<?> primitiveType = Primitives.unwrap(declaredType);
         if (!primitiveType.isPrimitive()) {
@@ -201,7 +201,7 @@ final class ClassfileExpressionUtils
         return accessibleType;
     }
 
-    static Class<?> accessibleType(Class<?> type)
+    public static Class<?> accessibleType(Class<?> type)
     {
         if (isAccessible(type)) {
             return type;

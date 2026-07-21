@@ -72,13 +72,13 @@ import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
-final class ClassfileLambdaGenerator
+public final class ClassfileLambdaGenerator
 {
     private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
 
     private ClassfileLambdaGenerator() {}
 
-    static Map<Lambda, CompiledLambda> generateMethodsForLambda(
+    public static Map<Lambda, CompiledLambda> generateMethodsForLambda(
             ClassDefinition definition,
             ClassfileCachedInstanceBinder cachedInstances,
             Expression expression,
@@ -89,6 +89,19 @@ final class ClassfileLambdaGenerator
             ClassfileClassTemplateCache.Bindings templateBindings)
     {
         Set<Lambda> lambdas = ImmutableSet.copyOf(extractLambdaExpressions(expression));
+        return generateMethodsForLambda(definition, cachedInstances, lambdas, functionManager, metadata, typeManager, charVarcharCoercion, templateBindings);
+    }
+
+    public static Map<Lambda, CompiledLambda> generateMethodsForLambda(
+            ClassDefinition definition,
+            ClassfileCachedInstanceBinder cachedInstances,
+            Set<Lambda> lambdas,
+            FunctionManager functionManager,
+            Metadata metadata,
+            TypeManager typeManager,
+            CharVarcharCoercion charVarcharCoercion,
+            ClassfileClassTemplateCache.Bindings templateBindings)
+    {
         Map<Lambda, CompiledLambda> compiled = new LinkedHashMap<>();
         int counter = 0;
         for (Lambda lambda : lambdas) {
@@ -289,9 +302,9 @@ final class ClassfileLambdaGenerator
         return methods.getFirst();
     }
 
-    record CompiledLambda(MethodDefinition method)
+    public record CompiledLambda(MethodDefinition method)
     {
-        CompiledLambda
+        public CompiledLambda
         {
             requireNonNull(method, "method is null");
         }

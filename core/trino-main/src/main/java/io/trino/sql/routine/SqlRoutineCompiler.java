@@ -16,20 +16,23 @@ package io.trino.sql.routine;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.ParameterizedType;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.DoWhileLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.control.WhileLoop;
-import io.airlift.bytecode.instruction.LabelNode;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassCompiler;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.CodeLabel;
+import io.airlift.classfile.CompiledUnit;
+import io.airlift.classfile.DefinedUnit;
+import io.airlift.classfile.DoWhileLoop;
+import io.airlift.classfile.ExpressionPlan;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Statement;
+import io.airlift.classfile.Variable;
+import io.airlift.classfile.WhileLoop;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.operator.scalar.SpecializedSqlScalarFunction;
@@ -40,10 +43,9 @@ import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
-import io.trino.sql.gen.CachedInstanceBinder;
-import io.trino.sql.gen.CallSiteBinder;
-import io.trino.sql.gen.ExpressionBytecodeCompiler;
-import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
+import io.trino.sql.gen.ClassfileCachedInstanceBinder;
+import io.trino.sql.gen.ClassfileExpressionCompiler;
+import io.trino.sql.gen.ClassfileLambdaGenerator.CompiledLambda;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
@@ -64,9 +66,11 @@ import io.trino.sql.routine.ir.IrStatement;
 import io.trino.sql.routine.ir.IrVariable;
 import io.trino.sql.routine.ir.IrWhile;
 import io.trino.type.CharVarcharCoercion;
-import io.trino.util.Reflection;
 
+import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -81,34 +85,31 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.primitives.Primitives.wrap;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantString;
-import static io.airlift.bytecode.expression.BytecodeExpressions.greaterThanOrEqual;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
-import static io.airlift.bytecode.instruction.Constant.loadBoolean;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
+import static io.airlift.classfile.BytecodeExpressions.constantString;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
-import static io.trino.sql.gen.BytecodeUtils.boxPrimitiveIfNecessary;
-import static io.trino.sql.gen.BytecodeUtils.unboxPrimitiveIfNecessary;
-import static io.trino.sql.gen.LambdaBytecodeGenerator.preGenerateLambdaExpression;
+import static io.trino.sql.gen.ClassfileExpressionUtils.accessibleType;
+import static io.trino.sql.gen.ClassfileExpressionUtils.boxIfNecessary;
+import static io.trino.sql.gen.ClassfileExpressionUtils.syntheticExpression;
+import static io.trino.sql.gen.ClassfileExpressionUtils.unboxIfNecessary;
+import static io.trino.sql.gen.ClassfileLambdaGenerator.generateMethodsForLambda;
 import static io.trino.sql.gen.LambdaExpressionExtractor.extractLambdaExpressions;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.isClassDumpEnabled;
-import static io.trino.util.CompilerUtils.makeClassName;
-import static io.trino.util.Reflection.constructorMethodHandle;
-import static java.util.Arrays.stream;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public final class SqlRoutineCompiler
 {
+    private static final HiddenClassDefiner HIDDEN_CLASS_DEFINER = HiddenClassDefiner.builder(MethodHandles.lookup()).build();
+
     private final FunctionManager functionManager;
     private final Metadata metadata;
     private final TypeManager typeManager;
@@ -134,14 +135,24 @@ public final class SqlRoutineCompiler
                 true,
                 true);
 
-        Class<?> clazz = compileClass(charVarcharCoercion, routine);
-
-        MethodHandle handle = stream(clazz.getMethods())
-                .filter(method -> method.getName().equals("run"))
-                .map(Reflection::methodHandle)
-                .collect(onlyElement());
-
-        MethodHandle instanceFactory = constructorMethodHandle(clazz);
+        DefinedUnit unit = defineUnit(compileUnit(charVarcharCoercion, routine));
+        Class<?> clazz = unit.primaryClass();
+        MethodHandles.Lookup lookup = unit.primaryLookup().orElseThrow();
+        MethodType runType = MethodType.methodType(
+                compilerType(routine.returnType()),
+                ImmutableList.<Class<?>>builder()
+                        .add(ConnectorSession.class)
+                        .addAll(parameterTypes.stream().map(SqlRoutineCompiler::compilerType).toList())
+                        .build());
+        MethodHandle handle;
+        MethodHandle instanceFactory;
+        try {
+            handle = lookup.findVirtual(clazz, "run", runType);
+            instanceFactory = lookup.findConstructor(clazz, MethodType.methodType(void.class));
+        }
+        catch (NoSuchMethodException | IllegalAccessException e) {
+            throw new RuntimeException(e);
+        }
 
         MethodHandle objectHandle = handle.asType(handle.type().changeParameterType(0, Object.class));
         MethodHandle objectInstanceFactory = instanceFactory.asType(instanceFactory.type().changeReturnType(Object.class));
@@ -163,53 +174,39 @@ public final class SqlRoutineCompiler
     @VisibleForTesting
     public Class<?> compileClass(CharVarcharCoercion charVarcharCoercion, IrRoutine routine)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("SqlRoutine"),
-                type(Object.class));
-
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        CachedInstanceBinder cachedInstanceBinder = new CachedInstanceBinder(classDefinition, callSiteBinder);
-
-        Map<Lambda, CompiledLambda> compiledLambdaMap = generateMethodsForLambda(classDefinition, cachedInstanceBinder, routine, charVarcharCoercion);
-
-        generateRunMethod(classDefinition, cachedInstanceBinder, compiledLambdaMap, routine, charVarcharCoercion);
-
-        declareConstructor(classDefinition, cachedInstanceBinder);
-
-        return defineHiddenClass(classDefinition, Object.class, callSiteBinder.getClassData());
+        return defineUnit(compileUnit(charVarcharCoercion, routine)).primaryClass();
     }
 
-    private Map<Lambda, CompiledLambda> generateMethodsForLambda(
-            ClassDefinition containerClassDefinition,
-            CachedInstanceBinder cachedInstanceBinder,
-            IrNode node,
-            CharVarcharCoercion charVarcharCoercion)
+    @VisibleForTesting
+    DefinedUnit defineUnit(CompiledUnit unit)
     {
-        Set<Lambda> lambdaExpressions = extractLambda(node);
-        ImmutableMap.Builder<Lambda, CompiledLambda> compiledLambdaMap = ImmutableMap.builder();
-        int counter = 0;
-        for (Lambda lambdaExpression : lambdaExpressions) {
-            CompiledLambda compiledLambda = preGenerateLambdaExpression(
-                    lambdaExpression,
-                    "lambda_" + counter,
-                    containerClassDefinition,
-                    compiledLambdaMap.buildOrThrow(),
-                    cachedInstanceBinder.getCallSiteBinder(),
-                    cachedInstanceBinder,
-                    functionManager,
-                    metadata,
-                    typeManager,
-                    charVarcharCoercion);
-            compiledLambdaMap.put(lambdaExpression, compiledLambda);
-            counter++;
-        }
-        return compiledLambdaMap.buildOrThrow();
+        return HIDDEN_CLASS_DEFINER.defineUnit(unit);
+    }
+
+    @VisibleForTesting
+    CompiledUnit compileUnit(CharVarcharCoercion charVarcharCoercion, IrRoutine routine)
+    {
+        ClassDefinition definition = ClassDefinition.define(ClassDesc.of(SqlRoutineCompiler.class.getPackageName() + ".SqlRoutine"))
+                .access(PUBLIC, FINAL)
+                .sourceFile("SqlRoutine.java");
+        ClassfileCachedInstanceBinder cachedInstances = new ClassfileCachedInstanceBinder(definition);
+        Map<Lambda, CompiledLambda> compiledLambdas = generateMethodsForLambda(
+                definition,
+                cachedInstances,
+                extractLambda(routine),
+                functionManager,
+                metadata,
+                typeManager,
+                charVarcharCoercion,
+                null);
+        generateRunMethod(definition, cachedInstances, compiledLambdas, routine, charVarcharCoercion);
+        declareConstructor(definition, cachedInstances);
+        return ClassCompiler.forTarget(HIDDEN_CLASS_DEFINER.compilationTarget()).compileUnit(definition.build());
     }
 
     private void generateRunMethod(
             ClassDefinition classDefinition,
-            CachedInstanceBinder cachedInstanceBinder,
+            ClassfileCachedInstanceBinder cachedInstanceBinder,
             Map<Lambda, CompiledLambda> compiledLambdaMap,
             IrRoutine routine,
             CharVarcharCoercion charVarcharCoercion)
@@ -217,68 +214,58 @@ public final class SqlRoutineCompiler
         ImmutableList.Builder<Parameter> parameterBuilder = ImmutableList.builder();
         parameterBuilder.add(arg("session", ConnectorSession.class));
         for (IrVariable sqlVariable : routine.parameters()) {
-            parameterBuilder.add(arg(name(sqlVariable), compilerType(sqlVariable.type())));
+            parameterBuilder.add(arg("arg_" + name(sqlVariable), compilerType(sqlVariable.type())));
         }
 
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "run",
-                compilerType(routine.returnType()),
-                parameterBuilder.build());
-
-        Scope scope = method.getScope();
-
-        scope.declareVariable(boolean.class, "wasNull");
-
-        Map<Integer, Variable> variables = VariableExtractor.extract(routine).stream()
-                .collect(toImmutableMap(IrVariable::field, variable -> getOrDeclareVariable(scope, variable), (a, _) -> a));
-
-        // Build mapping from reference names (used in Expression) to scope variable names (used in bytecode)
-        Map<String, String> referenceNameToScopeName = variables.keySet().stream()
-                .collect(toImmutableMap(SqlRoutinePlanner::variableReferenceName, SqlRoutineCompiler::name));
-
-        BytecodeVisitor visitor = new BytecodeVisitor(classDefinition, cachedInstanceBinder, compiledLambdaMap, variables, referenceNameToScopeName, charVarcharCoercion);
-        method.getBody().append(visitor.process(routine, scope));
+        List<Parameter> parameters = parameterBuilder.build();
+        MethodDefinition method = classDefinition.method(
+                        "run",
+                        compilerType(routine.returnType()),
+                        parameters.toArray(Parameter[]::new))
+                .access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable wasNull = body.declare("wasNull", constantFalse());
+        Map<Integer, Variable> variables = new HashMap<>();
+        for (int index = 0; index < routine.parameters().size(); index++) {
+            IrVariable variable = routine.parameters().get(index);
+            variables.put(variable.field(), body.declare(name(variable), parameters.get(index + 1)));
+        }
+        for (IrVariable variable : VariableExtractor.extract(routine)) {
+            variables.computeIfAbsent(variable.field(), _ -> body.declare(name(variable), constantNull(compilerType(variable.type()))));
+        }
+        BytecodeVisitor visitor = new BytecodeVisitor(
+                classDefinition,
+                cachedInstanceBinder,
+                compiledLambdaMap,
+                variables,
+                parameters,
+                method.thisVariable(),
+                parameters.getFirst(),
+                wasNull,
+                charVarcharCoercion);
+        body.append(visitor.process(routine, body));
     }
 
-    private static BytecodeNode throwIfInterrupted()
+    private static Statement throwIfInterrupted()
     {
-        return new IfStatement()
-                .condition(invokeStatic(Thread.class, "currentThread", Thread.class)
-                        .invoke("isInterrupted", boolean.class))
-                .ifTrue(new BytecodeBlock()
-                        .append(newInstance(RuntimeException.class, constantString("Thread interrupted")))
-                        .throwObject());
+        return IfStatement.builder()
+                .condition(invokeStatic(Thread.class, "currentThread", Thread.class).invoke("isInterrupted", boolean.class))
+                .then(block(newInstance(RuntimeException.class, constantString("Thread interrupted")).throwObject()))
+                .build();
     }
 
-    private static void declareConstructor(ClassDefinition classDefinition, CachedInstanceBinder cachedInstanceBinder)
+    private static void declareConstructor(ClassDefinition classDefinition, ClassfileCachedInstanceBinder cachedInstanceBinder)
     {
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC));
-        BytecodeBlock body = constructorDefinition.getBody();
-        body.append(constructorDefinition.getThis())
-                .invokeConstructor(Object.class);
-        cachedInstanceBinder.generateInitializations(constructorDefinition.getThis(), body);
+        MethodDefinition constructorDefinition = classDefinition.constructor().access(PUBLIC);
+        CodeBlock.Builder body = constructorDefinition.body();
+        body.invokeSuperConstructor();
+        cachedInstanceBinder.generateInitializations(constructorDefinition.thisVariable(), body);
         body.ret();
     }
 
-    private static Variable getOrDeclareVariable(Scope scope, IrVariable variable)
+    private static Class<?> compilerType(Type type)
     {
-        return getOrDeclareVariable(scope, compilerType(variable.type()), name(variable));
-    }
-
-    private static Variable getOrDeclareVariable(Scope scope, ParameterizedType type, String name)
-    {
-        try {
-            return scope.getVariable(name);
-        }
-        catch (IllegalArgumentException e) {
-            return scope.declareVariable(type, name);
-        }
-    }
-
-    private static ParameterizedType compilerType(Type type)
-    {
-        return type(wrap(type.getJavaType()));
+        return accessibleType(wrap(type.getJavaType()));
     }
 
     private static String name(IrVariable variable)
@@ -292,259 +279,208 @@ public final class SqlRoutineCompiler
     }
 
     private class BytecodeVisitor
-            implements IrNodeVisitor<Scope, BytecodeNode>
+            implements IrNodeVisitor<CodeBlock.Builder, Statement>
     {
-        private final ClassDefinition classDefinition;
-        private final CachedInstanceBinder cachedInstanceBinder;
-        private final Map<Lambda, CompiledLambda> compiledLambdaMap;
         private final Map<Integer, Variable> variables;
-        private final Map<String, String> referenceNameToScopeName;
-        private final CharVarcharCoercion charVarcharCoercion;
-
-        private final Map<IrLabel, LabelNode> continueLabels = new HashMap<>();
-        private final Map<IrLabel, LabelNode> breakLabels = new HashMap<>();
+        private final Map<String, Variable> referenceVariables;
+        private final Variable wasNull;
+        private final ClassfileExpressionCompiler expressionCompiler;
+        private final Map<IrLabel, CodeLabel> continueLabels = new HashMap<>();
+        private final Map<IrLabel, CodeLabel> breakLabels = new HashMap<>();
 
         public BytecodeVisitor(
                 ClassDefinition classDefinition,
-                CachedInstanceBinder cachedInstanceBinder,
+                ClassfileCachedInstanceBinder cachedInstanceBinder,
                 Map<Lambda, CompiledLambda> compiledLambdaMap,
                 Map<Integer, Variable> variables,
-                Map<String, String> referenceNameToScopeName,
+                List<Parameter> parameters,
+                Variable thisVariable,
+                Parameter session,
+                Variable wasNull,
                 CharVarcharCoercion charVarcharCoercion)
         {
-            this.classDefinition = requireNonNull(classDefinition, "classDefinition is null");
-            this.cachedInstanceBinder = requireNonNull(cachedInstanceBinder, "cachedInstanceBinder is null");
-            this.compiledLambdaMap = requireNonNull(compiledLambdaMap, "compiledLambdaMap is null");
-            this.variables = requireNonNull(variables, "variables is null");
-            this.referenceNameToScopeName = requireNonNull(referenceNameToScopeName, "referenceNameToScopeName is null");
-            this.charVarcharCoercion = requireNonNull(charVarcharCoercion, "charVarcharCoercion is null");
+            this.variables = Map.copyOf(requireNonNull(variables, "variables is null"));
+            this.referenceVariables = variables.entrySet().stream()
+                    .collect(toImmutableMap(entry -> SqlRoutinePlanner.variableReferenceName(entry.getKey()), Map.Entry::getValue));
+            this.wasNull = requireNonNull(wasNull, "wasNull is null");
+            BiFunction<Reference, Variable, BytecodeExpression> referenceCompiler = (reference, referenceWasNull) -> {
+                Variable variable = referenceVariables.get(reference.name());
+                if (variable == null) {
+                    throw new UnsupportedOperationException("Reference not found in routine variables: " + reference.name());
+                }
+                return unboxIfNecessary(variable, compilerType(reference.type()), referenceWasNull);
+            };
+            this.expressionCompiler = new ClassfileExpressionCompiler(
+                    classDefinition,
+                    cachedInstanceBinder,
+                    referenceCompiler,
+                    functionManager,
+                    metadata,
+                    typeManager,
+                    charVarcharCoercion,
+                    null,
+                    compiledLambdaMap,
+                    thisVariable,
+                    session,
+                    wasNull,
+                    parameters);
         }
 
         @Override
-        public BytecodeNode visitNode(IrNode node, Scope context)
+        public Statement visitNode(IrNode node, CodeBlock.Builder context)
         {
             throw new VerifyException("Unsupported node: " + node.getClass().getSimpleName());
         }
 
         @Override
-        public BytecodeNode visitRoutine(IrRoutine node, Scope scope)
+        public Statement visitRoutine(IrRoutine node, CodeBlock.Builder context)
         {
-            return process(node.body(), scope);
+            if (node.body() instanceof IrBlock block && block.label().isEmpty()) {
+                appendBlockContents(block, context);
+                return CodeBlock.blockBuilder().build();
+            }
+            return process(node.body(), context);
         }
 
         @Override
-        public BytecodeNode visitSet(IrSet node, Scope scope)
+        public Statement visitSet(IrSet node, CodeBlock.Builder context)
         {
-            return new BytecodeBlock()
-                    .append(compile(node.value(), scope))
-                    .putVariable(variables.get(node.target().field()));
+            return block(variables.get(node.target().field()).set(compile(node.value())));
         }
 
         @Override
-        public BytecodeNode visitBlock(IrBlock node, Scope scope)
+        public Statement visitBlock(IrBlock node, CodeBlock.Builder context)
         {
-            BytecodeBlock block = new BytecodeBlock();
+            CodeBlock.Builder block = CodeBlock.blockBuilder();
+            appendBlockContents(node, block);
+            return block.build();
+        }
 
+        private void appendBlockContents(IrBlock node, CodeBlock.Builder block)
+        {
             for (IrVariable sqlVariable : node.variables()) {
-                block.append(compile(sqlVariable.defaultValue(), scope))
-                        .putVariable(variables.get(sqlVariable.field()));
+                block.append(variables.get(sqlVariable.field()).set(compile(sqlVariable.defaultValue())));
             }
 
-            LabelNode continueLabel = new LabelNode("continue");
-            LabelNode breakLabel = new LabelNode("break");
-
             node.label().ifPresent(label -> {
+                CodeLabel continueLabel = block.label("continue");
+                CodeLabel breakLabel = block.label("break");
                 verify(continueLabels.putIfAbsent(label, continueLabel) == null, "continue label for loop label %s already exists", label);
                 verify(breakLabels.putIfAbsent(label, breakLabel) == null, "break label for loop label %s already exists", label);
-                block.visitLabel(continueLabel);
+                block.mark(continueLabel);
             });
 
             for (IrStatement statement : node.statements()) {
-                block.append(process(statement, scope));
+                block.append(process(statement, block));
             }
-
-            if (node.label().isPresent()) {
-                block.visitLabel(breakLabel);
-            }
-
-            return block;
+            node.label().ifPresent(label -> block.mark(breakLabels.get(label)));
         }
 
         @Override
-        public BytecodeNode visitReturn(IrReturn node, Scope scope)
+        public Statement visitReturn(IrReturn node, CodeBlock.Builder context)
         {
-            Expression value = node.value();
-            return new BytecodeBlock()
-                    .append(compile(value, scope))
-                    .ret(wrap(value.type().getJavaType()));
+            return compile(node.value()).ret();
         }
 
         @Override
-        public BytecodeNode visitContinue(IrContinue node, Scope scope)
+        public Statement visitContinue(IrContinue node, CodeBlock.Builder context)
         {
-            LabelNode label = continueLabels.get(node.target());
+            CodeLabel label = continueLabels.get(node.target());
             verify(label != null, "continue target does not exist");
-            return new BytecodeBlock()
-                    .gotoLabel(label);
+            return CodeBlock.blockBuilder().jump(label).build();
         }
 
         @Override
-        public BytecodeNode visitBreak(IrBreak node, Scope scope)
+        public Statement visitBreak(IrBreak node, CodeBlock.Builder context)
         {
-            LabelNode label = breakLabels.get(node.target());
+            CodeLabel label = breakLabels.get(node.target());
             verify(label != null, "break target does not exist");
-            return new BytecodeBlock()
-                    .gotoLabel(label);
+            return CodeBlock.blockBuilder().jump(label).build();
         }
 
         @Override
-        public BytecodeNode visitIf(IrIf node, Scope scope)
+        public Statement visitIf(IrIf node, CodeBlock.Builder context)
         {
-            IfStatement ifStatement = new IfStatement()
-                    .condition(compileBoolean(node.condition(), scope))
-                    .ifTrue(process(node.ifTrue(), scope));
-
-            if (node.ifFalse().isPresent()) {
-                ifStatement.ifFalse(process(node.ifFalse().get(), scope));
-            }
-
-            return ifStatement;
+            IfStatement.Builder statement = IfStatement.builder()
+                    .condition(compileBoolean(node.condition()))
+                    .then(process(node.ifTrue(), context));
+            node.ifFalse().ifPresent(ifFalse -> statement.otherwise(process(ifFalse, context)));
+            return statement.build();
         }
 
         @Override
-        public BytecodeNode visitWhile(IrWhile node, Scope scope)
+        public Statement visitWhile(IrWhile node, CodeBlock.Builder context)
         {
-            return compileLoop(scope, node.label(), interruption -> new WhileLoop()
-                    .condition(compileBoolean(node.condition(), scope))
-                    .body(new BytecodeBlock()
-                            .append(interruption)
-                            .append(process(node.body(), scope))));
+            return compileLoop(node.label(), interruption -> WhileLoop.builder()
+                    .condition(compileBoolean(node.condition()))
+                    .body(block(interruption, process(node.body(), context)))
+                    .build());
         }
 
         @Override
-        public BytecodeNode visitRepeat(IrRepeat node, Scope scope)
+        public Statement visitRepeat(IrRepeat node, CodeBlock.Builder context)
         {
-            return compileLoop(scope, node.label(), interruption -> new DoWhileLoop()
-                    .condition(not(compileBoolean(node.condition(), scope)))
-                    .body(new BytecodeBlock()
-                            .append(interruption)
-                            .append(process(node.block(), scope))));
+            return compileLoop(node.label(), interruption -> DoWhileLoop.builder()
+                    .condition(compileBoolean(node.condition()).not())
+                    .body(block(interruption, process(node.block(), context)))
+                    .build());
         }
 
         @Override
-        public BytecodeNode visitLoop(IrLoop node, Scope scope)
+        public Statement visitLoop(IrLoop node, CodeBlock.Builder context)
         {
-            return compileLoop(scope, node.label(), interruption -> new WhileLoop()
-                    .condition(loadBoolean(true))
-                    .body(new BytecodeBlock()
-                            .append(interruption)
-                            .append(process(node.block(), scope))));
+            return compileLoop(node.label(), interruption -> WhileLoop.builder()
+                    .condition(constantFalse().not())
+                    .body(block(interruption, process(node.block(), context)))
+                    .build());
         }
 
-        private BytecodeNode compileLoop(Scope scope, Optional<IrLabel> label, Function<BytecodeBlock, BytecodeNode> loop)
+        private Statement compileLoop(Optional<IrLabel> label, Function<Statement, Statement> loop)
         {
-            BytecodeBlock block = new BytecodeBlock();
-
-            Variable interruption = scope.getOrCreateTempVariable(int.class);
-            block.putVariable(interruption, 0);
-
-            BytecodeBlock interruptionBlock = new BytecodeBlock()
-                    .append(interruption.increment())
-                    .append(new IfStatement()
-                            .condition(greaterThanOrEqual(interruption, constantInt(1000)))
-                            .ifTrue(new BytecodeBlock()
-                                    .append(interruption.set(constantInt(0)))
-                                    .append(throwIfInterrupted())));
-
-            LabelNode continueLabel = new LabelNode("continue");
-            LabelNode breakLabel = new LabelNode("break");
+            CodeBlock.Builder block = CodeBlock.blockBuilder();
+            Variable interruptionCounter = block.declare("interruptionCounter", constantInt(0));
+            Statement interruption = block(
+                    interruptionCounter.increment(),
+                    IfStatement.builder()
+                            .condition(interruptionCounter.greaterThanOrEqual(constantInt(1000)))
+                            .then(block(interruptionCounter.set(constantInt(0)), throwIfInterrupted()))
+                            .build());
 
             if (label.isPresent()) {
+                CodeLabel continueLabel = block.label("continue");
+                CodeLabel breakLabel = block.label("break");
                 verify(continueLabels.putIfAbsent(label.get(), continueLabel) == null, "continue label for loop label %s already exists", label.get());
                 verify(breakLabels.putIfAbsent(label.get(), breakLabel) == null, "break label for loop label %s already exists", label.get());
-                block.visitLabel(continueLabel);
+                block.mark(continueLabel);
             }
 
-            block.append(loop.apply(interruptionBlock));
-
-            if (label.isPresent()) {
-                block.visitLabel(breakLabel);
-            }
-
-            scope.releaseTempVariableForReuse(interruption);
-
-            return block;
+            block.append(loop.apply(interruption));
+            label.ifPresent(value -> block.mark(breakLabels.get(value)));
+            return block.build();
         }
 
-        private BytecodeNode compile(Expression expression, Scope scope)
+        private BytecodeExpression compile(Expression expression)
         {
-            BiFunction<Reference, Scope, BytecodeNode> routineReferenceCompiler = (reference, refScope) -> {
-                String scopeName = referenceNameToScopeName.get(reference.name());
-                if (scopeName != null) {
-                    Class<?> boxedType = wrap(reference.type().getJavaType());
-                    return new BytecodeBlock()
-                            .append(refScope.getVariable(scopeName))
-                            .append(unboxPrimitiveIfNecessary(refScope, boxedType));
-                }
-                throw new UnsupportedOperationException("Reference not found in routine variables: " + reference.name());
-            };
-
-            ExpressionBytecodeCompiler expressionCompiler = new ExpressionBytecodeCompiler(
-                    classDefinition,
-                    cachedInstanceBinder.getCallSiteBinder(),
-                    cachedInstanceBinder,
-                    routineReferenceCompiler,
-                    functionManager,
-                    metadata,
-                    typeManager,
-                    charVarcharCoercion,
-                    compiledLambdaMap,
-                    ImmutableList.of());
-
-            BytecodeBlock block = new BytecodeBlock()
-                    .comment("boolean wasNull = false;")
-                    .putVariable(scope.getVariable("wasNull"), expression.type().getJavaType() == void.class);
-            if (isClassDumpEnabled()) {
-                block.comment("expression: " + expression);
-            }
-            return block
-                    .append(expressionCompiler.compile(expression, scope))
-                    .append(boxPrimitiveIfNecessary(scope, wrap(expression.type().getJavaType())));
+            Class<?> resultType = compilerType(expression.type());
+            BytecodeExpression value = expressionCompiler.compile(expression);
+            return syntheticExpression(resultType, _ -> {
+                CodeBlock.Builder setup = CodeBlock.blockBuilder();
+                setup.append(wasNull.set(constantFalse()));
+                Variable result = setup.declare("expressionResult", value);
+                return new ExpressionPlan(setup.build(), boxIfNecessary(result, resultType, wasNull));
+            });
         }
 
-        private BytecodeNode compileBoolean(Expression expression, Scope scope)
+        private BytecodeExpression compileBoolean(Expression expression)
         {
             checkArgument(expression.type().equals(BooleanType.BOOLEAN), "type must be boolean");
-
-            LabelNode notNull = new LabelNode("notNull");
-            LabelNode done = new LabelNode("done");
-
-            return new BytecodeBlock()
-                    .append(compile(expression, scope))
-                    .comment("if value is null, return false, otherwise unbox")
-                    .dup()
-                    .ifNotNullGoto(notNull)
-                    .pop()
-                    .push(false)
-                    .gotoLabel(done)
-                    .visitLabel(notNull)
-                    .invokeVirtual(Boolean.class, "booleanValue", boolean.class)
-                    .visitLabel(done);
-        }
-
-        private static BytecodeNode not(BytecodeNode node)
-        {
-            LabelNode trueLabel = new LabelNode("true");
-            LabelNode endLabel = new LabelNode("end");
-            return new BytecodeBlock()
-                    .append(node)
-                    .comment("boolean not")
-                    .ifTrueGoto(trueLabel)
-                    .push(true)
-                    .gotoLabel(endLabel)
-                    .visitLabel(trueLabel)
-                    .push(false)
-                    .visitLabel(endLabel);
+            BytecodeExpression value = expressionCompiler.compile(expression);
+            return syntheticExpression(boolean.class, _ -> {
+                CodeBlock.Builder setup = CodeBlock.blockBuilder();
+                setup.append(wasNull.set(constantFalse()));
+                Variable result = setup.declare("condition", value);
+                return new ExpressionPlan(setup.build(), wasNull.not().and(result));
+            });
         }
     }
 

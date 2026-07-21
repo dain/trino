@@ -13,6 +13,8 @@
  */
 package io.trino.sql.routine;
 
+import io.airlift.classfile.CompiledUnit;
+import io.airlift.classfile.DefinedUnit;
 import io.trino.util.Reflection;
 
 import java.lang.invoke.MethodHandle;
@@ -22,6 +24,7 @@ import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.SESSION;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.compiler;
 import static io.trino.sql.routine.SqlRoutineCompilerTestUtils.incrementRoutine;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static io.trino.util.Reflection.constructorMethodHandle;
 
 public final class SqlRoutineCompilerScalingExperiment
@@ -43,14 +46,25 @@ public final class SqlRoutineCompilerScalingExperiment
             throws Throwable
     {
         long start = System.nanoTime();
-        Class<?> generatedClass;
+        SqlRoutineCompiler compiler = compiler();
+        CompiledUnit unit;
         try {
-            generatedClass = compiler().compileClass(incrementRoutine(statements));
+            unit = compiler.compileUnit(SQL_STANDARD, incrementRoutine(statements));
         }
         catch (Throwable throwable) {
-            throw new AssertionError("statements=" + statements + " stage=GENERATE_DEFINE", throwable);
+            throw new AssertionError("statements=" + statements + " stage=COMPILE", throwable);
         }
-        long generated = System.nanoTime();
+        long compiled = System.nanoTime();
+
+        DefinedUnit definedUnit;
+        try {
+            definedUnit = compiler.defineUnit(unit);
+        }
+        catch (Throwable throwable) {
+            throw new AssertionError("statements=" + statements + " stage=DEFINE", throwable);
+        }
+        long defined = System.nanoTime();
+        Class<?> generatedClass = definedUnit.primaryClass();
 
         Object instance;
         try {
@@ -78,10 +92,29 @@ public final class SqlRoutineCompilerScalingExperiment
         long executed = System.nanoTime();
 
         System.out.printf(
-                "statements=%d generate_define_ms=%.3f construct_ms=%.3f first_execution_ms=%.3f%n",
+                "statements=%d compile_ms=%.3f define_ms=%.3f construct_ms=%.3f first_execution_ms=%.3f physical_classes=%d warnings=%d%n",
                 statements,
-                (generated - start) / 1_000_000.0,
-                (constructed - generated) / 1_000_000.0,
-                (executed - constructed) / 1_000_000.0);
+                (compiled - start) / 1_000_000.0,
+                (defined - compiled) / 1_000_000.0,
+                (constructed - defined) / 1_000_000.0,
+                (executed - constructed) / 1_000_000.0,
+                unit.report().classes().size(),
+                unit.report().warnings().size());
+        unit.report().classes().forEach(classInfo -> {
+            System.out.println("  class=%s classfile_bytes=%d".formatted(classInfo.type().displayName(), classInfo.classfileBytes()));
+            classInfo.methods().stream()
+                    .filter(method -> method.codeBytes() > 1)
+                    .forEach(method -> System.out.println(
+                            "    method=%s code_bytes=%d max_stack=%d max_locals=%d".formatted(
+                                    method.name(),
+                                    method.codeBytes(),
+                                    method.maxStack(),
+                                    method.maxLocals())));
+        });
+        unit.report().warnings().forEach(warning -> System.out.println(
+                "  warning=%s location=%s message=%s".formatted(
+                        warning.category(),
+                        warning.location(),
+                        warning.message())));
     }
 }

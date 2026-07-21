@@ -93,7 +93,7 @@ import static io.trino.util.FastutilSetHelper.toFastutilHashSet;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
-final class ClassfileExpressionCompiler
+public final class ClassfileExpressionCompiler
 {
     private static final int LOGICAL_DEFAULT = 0;
     private static final int LOGICAL_NULL_SEEN = 1;
@@ -114,7 +114,7 @@ final class ClassfileExpressionCompiler
     private final Variable wasNull;
     private final List<Parameter> contextArguments;
 
-    ClassfileExpressionCompiler(
+    public ClassfileExpressionCompiler(
             ClassDefinition classDefinition,
             ClassfileCachedInstanceBinder cachedInstanceBinder,
             BiFunction<Reference, Variable, BytecodeExpression> referenceCompiler,
@@ -144,7 +144,7 @@ final class ClassfileExpressionCompiler
         this.contextArguments = List.copyOf(requireNonNull(contextArguments, "contextArguments is null"));
     }
 
-    BytecodeExpression compile(Expression expression)
+    public BytecodeExpression compile(Expression expression)
     {
         return compile(expression, Optional.empty(), ImmutableMap.of());
     }

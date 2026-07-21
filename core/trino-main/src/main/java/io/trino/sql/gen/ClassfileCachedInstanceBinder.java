@@ -28,7 +28,7 @@ import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.util.Objects.requireNonNull;
 
-final class ClassfileCachedInstanceBinder
+public final class ClassfileCachedInstanceBinder
 {
     private final ClassDefinition definition;
     private final Map<FieldDefinition, MethodHandle> initializers = new LinkedHashMap<>();
@@ -36,7 +36,7 @@ final class ClassfileCachedInstanceBinder
     private int nextId;
     private boolean frozen;
 
-    ClassfileCachedInstanceBinder(ClassDefinition definition)
+    public ClassfileCachedInstanceBinder(ClassDefinition definition)
     {
         this.definition = requireNonNull(definition, "definition is null");
     }
@@ -66,7 +66,7 @@ final class ClassfileCachedInstanceBinder
         });
     }
 
-    void generateInitializations(Variable thisVariable, CodeBlock.Builder body)
+    public void generateInitializations(Variable thisVariable, CodeBlock.Builder body)
     {
         checkState(!frozen, "Cached instance initializations already generated");
         initializers.forEach((field, factory) -> body.append(thisVariable.setField(field, boundMethodHandle(factory).invoke())));
