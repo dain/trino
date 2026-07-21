@@ -43,6 +43,7 @@ import io.trino.array.ObjectBigArray;
 import io.trino.array.SliceBigArray;
 import io.trino.array.SqlMapBigArray;
 import io.trino.array.SqlRowBigArray;
+import io.trino.server.PluginClassLoader;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
@@ -134,6 +135,8 @@ public final class StateCompiler
 {
     private static final String GENERATED_PACKAGE = "io.trino.$gen";
     private static final AtomicLong CLASS_ID = new AtomicLong();
+    private static final MethodHandles.Lookup ENGINE_LOOKUP = MethodHandles.lookup();
+    private static final HiddenClassContext ENGINE_HIDDEN_CLASS_CONTEXT = HiddenClassContext.createEngineContext();
 
     private StateCompiler() {}
 
@@ -145,7 +148,7 @@ public final class StateCompiler
 
     private record HiddenClassContext(HiddenClassDefiner definer)
     {
-        private static HiddenClassContext create(ClassLoader classLoader)
+        private static HiddenClassContext createEngineContext()
         {
             String anchorName = GENERATED_PACKAGE + "." + UUID.randomUUID().toString().replace("-", "");
             ClassDefinition hostDefinition = ClassDefinition.define(ClassDesc.of(anchorName)).access(FINAL);
@@ -154,9 +157,7 @@ public final class StateCompiler
                     .body()
                     .ret(invokeStatic(MethodHandles.class, "lookup", MethodHandles.Lookup.class));
 
-            StandardClassDefiner hostDefiner = StandardClassDefiner.builder(StateCompiler.class.getClassLoader())
-                    .overrideLoader(classLoader)
-                    .build();
+            StandardClassDefiner hostDefiner = StandardClassDefiner.builder(StateCompiler.class.getClassLoader()).build();
             Class<?> hostClass = hostDefiner.defineClass(hostDefinition.build());
             try {
                 Method lookupMethod = hostClass.getDeclaredMethod("lookup");
@@ -181,7 +182,13 @@ public final class StateCompiler
 
     private static HiddenClassContext hiddenClassContext(ClassLoader classLoader)
     {
-        return HiddenClassContext.create(classLoader);
+        if (classLoader == StateCompiler.class.getClassLoader()) {
+            return ENGINE_HIDDEN_CLASS_CONTEXT;
+        }
+        if (classLoader instanceof PluginClassLoader pluginClassLoader) {
+            return new HiddenClassContext(pluginClassLoader.getGeneratedClassDefiner(ENGINE_LOOKUP));
+        }
+        throw new IllegalArgumentException("State interface must be loaded by the engine or a PluginClassLoader: " + classLoader);
     }
 
     private record HiddenClass<T>(MethodHandles.Lookup lookup, Class<? extends T> type)

@@ -14,27 +14,46 @@
 package io.trino.server;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.HiddenClassDefiner;
+import io.airlift.classfile.StandardClassDefiner;
 
 import java.io.IOException;
+import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.UUID;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static java.lang.StackWalker.Option.RETAIN_CLASS_REFERENCE;
 import static java.lang.System.identityHashCode;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Objects.requireNonNull;
 
 public class PluginClassLoader
         extends URLClassLoader
 {
+    private static final String GENERATED_PACKAGE = "io.trino.$gen";
+    private static final StackWalker CALLER_CLASS_WALKER = StackWalker.getInstance(RETAIN_CLASS_REFERENCE);
+
     private final String pluginName;
     private final ClassLoader spiClassLoader;
     private final List<String> spiPackages;
     private final List<String> spiPackagesExcluded;
     private final List<String> spiResources;
     private final List<String> spiResourcesExcluded;
+    private final Object generatedClassContextLock = new Object();
+
+    private HiddenClassDefiner generatedClassDefiner;
+    private Class<?> generatedClassAnchor;
 
     public PluginClassLoader(
             String pluginName,
@@ -84,6 +103,58 @@ public class PluginClassLoader
     public String getId()
     {
         return pluginName;
+    }
+
+    /**
+     * Returns the hidden-class definition capability owned by this plugin loader. The lookup is a
+     * caller capability: the original lookup must belong to the class making this request. An
+     * original lookup created by plugin code, a lookup teleported into an engine class with
+     * {@link MethodHandles#privateLookupIn}, or a replayed lookup belonging to another engine class
+     * is rejected.
+     */
+    public final HiddenClassDefiner getGeneratedClassDefiner(MethodHandles.Lookup engineLookup)
+    {
+        requireNonNull(engineLookup, "engineLookup is null");
+        if (!engineLookup.hasFullPrivilegeAccess() ||
+                (engineLookup.lookupModes() & MethodHandles.Lookup.ORIGINAL) == 0 ||
+                engineLookup.lookupClass().getClassLoader() != PluginClassLoader.class.getClassLoader() ||
+                engineLookup.lookupClass() != CALLER_CLASS_WALKER.getCallerClass()) {
+            throw new SecurityException("Generated class definition requires an original full-privilege engine lookup");
+        }
+
+        synchronized (generatedClassContextLock) {
+            if (generatedClassDefiner == null) {
+                initializeGeneratedClassDefiner();
+            }
+            return generatedClassDefiner;
+        }
+    }
+
+    private void initializeGeneratedClassDefiner()
+    {
+        String anchorName = GENERATED_PACKAGE + "." + UUID.randomUUID().toString().replace("-", "");
+        ClassDefinition anchorDefinition = ClassDefinition.define(ClassDesc.of(anchorName)).access(FINAL);
+        anchorDefinition.method("lookup", MethodHandles.Lookup.class)
+                .access(PRIVATE, STATIC)
+                .body()
+                .ret(invokeStatic(MethodHandles.class, "lookup", MethodHandles.Lookup.class));
+
+        StandardClassDefiner anchorDefiner = StandardClassDefiner.builder(PluginClassLoader.class.getClassLoader())
+                .overrideLoader(this)
+                .build();
+        Class<?> anchorClass = anchorDefiner.defineClass(anchorDefinition.build());
+        try {
+            Method lookupMethod = anchorClass.getDeclaredMethod("lookup");
+            if (!lookupMethod.trySetAccessible()) {
+                throw new IllegalStateException("Could not access generated class lookup anchor");
+            }
+            MethodHandles.Lookup lookup = (MethodHandles.Lookup) lookupMethod.invoke(null);
+            generatedClassDefiner = HiddenClassDefiner.builder(lookup).build();
+            generatedClassAnchor = anchorClass;
+        }
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException("Could not initialize generated class lookup anchor", e);
+        }
     }
 
     @Override

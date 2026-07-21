@@ -20,12 +20,15 @@ import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandles;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static java.lang.classfile.ClassFile.ACC_ABSTRACT;
+import static java.lang.classfile.ClassFile.ACC_FINAL;
 import static java.lang.classfile.ClassFile.ACC_INTERFACE;
 import static java.lang.classfile.ClassFile.ACC_PUBLIC;
+import static java.lang.classfile.ClassFile.ACC_STATIC;
 import static java.lang.constant.ConstantDescs.CD_long;
 
 final class StateCompilerTestStateInterfaceGenerator
@@ -55,6 +58,27 @@ final class StateCompilerTestStateInterfaceGenerator
 
         return ((GeneratedInterfaceClassLoader) classLoader).define(className, classFile)
                 .asSubclass(AccumulatorState.class);
+    }
+
+    public static MethodHandles.Lookup generatePluginLookup(ClassLoader classLoader)
+    {
+        GeneratedInterfaceClassLoader pluginClassLoader = (GeneratedInterfaceClassLoader) classLoader;
+        String className = StateCompilerTestStateInterfaceGenerator.class.getPackageName() + ".GeneratedLookupProvider" + NEXT_CLASS_ID.incrementAndGet();
+        ClassDesc methodHandles = ClassDesc.of(MethodHandles.class.getName());
+        ClassDesc lookup = ClassDesc.of(MethodHandles.Lookup.class.getName());
+        MethodTypeDesc lookupMethodType = MethodTypeDesc.of(lookup);
+        byte[] classFile = ClassFile.of().build(ClassDesc.of(className), classBuilder -> classBuilder
+                .withFlags(ACC_PUBLIC | ACC_FINAL)
+                .withMethodBody("lookup", lookupMethodType, ACC_PUBLIC | ACC_STATIC, code -> code
+                        .invokestatic(methodHandles, "lookup", lookupMethodType)
+                        .areturn()));
+
+        try {
+            return (MethodHandles.Lookup) pluginClassLoader.define(className, classFile).getMethod("lookup").invoke(null);
+        }
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     @SuppressWarnings("BanClassLoader")
